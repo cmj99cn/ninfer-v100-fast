@@ -345,6 +345,7 @@ int main(int argc, char** argv) {
         engine_options.enable_vision  = cli.enable_vision;
         engine_options.use_cuda_graph    = cli.use_cuda_graph;
         engine_options.expert_cache_mib  = cli.expert_cache_mib;
+        engine_options.expert_mode       = cli.expert_mode;
         engine_options.load_progress     = load_progress.callback();
 
         // Wire the hybrid prefix cache: --prefix-cache enables it explicitly, and a positive

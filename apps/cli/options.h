@@ -47,6 +47,8 @@ struct Options {
     std::uint32_t host_cache_mib = 0;
     // Per-rank expert residency cache for the qwen3.8-flash-next package (MiB). 0 = auto.
     std::uint32_t expert_cache_mib = 0;
+    // --expert-mode resident|layered; layered degrades to resident with a static profile.
+    ExpertMode expert_mode = ExpertMode::Resident;
 
     bool raw_output      = false;
     bool print_token_ids = false;

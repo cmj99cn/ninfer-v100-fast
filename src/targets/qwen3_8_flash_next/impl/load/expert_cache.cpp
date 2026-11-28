@@ -182,6 +182,7 @@ ExpertCache::ExpertCache(const ExpertCacheOptions& options, std::uint64_t pair_b
     }
 
     access_counts_.assign(static_cast<std::size_t>(kRankPairs), 0);
+    profile_counts_.assign(static_cast<std::size_t>(kRankPairs), 0);
     slot_of_.assign(static_cast<std::size_t>(kRankPairs), -1);
     resident_.assign(static_cast<std::size_t>(plan_.pairs), {0, 0});
     reference_.assign(static_cast<std::size_t>(plan_.pairs), 0);
@@ -276,7 +277,14 @@ void ExpertCache::seed(const std::filesystem::path& profile) {
     });
 
     for (const auto& entry : entries) {
+        if (entry.layer >= kTextLayers) { continue; }
+        if (entry.expert < expert_begin_ || entry.expert >= expert_begin_ + kRankExperts) { continue; }
+        profile_counts_[static_cast<std::size_t>(key(entry.layer, entry.expert - expert_begin_))] =
+            entry.count;
+    }
+    for (const auto& entry : entries) {
         if (stats_.residency == static_cast<std::uint32_t>(plan_.pairs)) { break; }
+        if (entry.layer >= kTextLayers) { continue; }
         if (entry.expert < expert_begin_ || entry.expert >= expert_begin_ + kRankExperts) { continue; }
         place(entry.layer, entry.expert - expert_begin_);
     }
@@ -411,6 +419,36 @@ std::uint32_t ExpertCache::load(std::uint32_t layer, std::uint32_t expert) {
     }
     ++stats_.miss_count;
     return place(layer, expert);
+}
+
+std::uint32_t ExpertCache::install(std::uint32_t layer, std::uint32_t expert) {
+    if (frozen_) {
+        throw std::logic_error("the expert cache residency is frozen; a swap cannot be installed");
+    }
+    return place(layer, expert);
+}
+
+bool ExpertCache::evict(std::uint32_t layer, std::uint32_t expert) noexcept {
+    if (frozen_ || layer >= kTextLayers || expert >= kRankExperts) { return false; }
+    const auto index = static_cast<std::size_t>(key(layer, expert));
+    const auto slot  = slot_of_[index];
+    if (slot < 0 || prefetch_hold_[static_cast<std::size_t>(slot)] != 0) { return false; }
+    slot_of_[index]                                       = -1;
+    resident_[static_cast<std::size_t>(slot)]             = {0, 0};
+    reference_[static_cast<std::size_t>(slot)]            = 0;
+    spare_mark_[static_cast<std::size_t>(slot)]           = 1;
+    spare_.push_back(static_cast<std::uint32_t>(slot));
+    --stats_.residency;
+    return true;
+}
+
+std::uint32_t ExpertCache::free_slots() const noexcept {
+    return static_cast<std::uint32_t>(plan_.pairs) - stats_.residency;
+}
+
+std::span<const std::uint64_t> ExpertCache::profile_counts(std::uint32_t layer) const noexcept {
+    const std::size_t begin = static_cast<std::size_t>(layer) * kRankExperts;
+    return {profile_counts_.data() + begin, static_cast<std::size_t>(kRankExperts)};
 }
 
 std::uint64_t ExpertCache::slot_offset(std::uint32_t slot) const noexcept {

@@ -51,6 +51,7 @@ struct Options {
     std::string draft_model;
     std::vector<TokenId> target_tokens;
     std::string expert_cache_profile;
+    std::string expert_mode = "resident";
 };
 
 void require(bool condition, const std::string& message) {
@@ -139,6 +140,10 @@ Options parse_options(int argc, char** argv) {
             options.target_tokens = parse_ids(next());
         } else if (arg == "--expert-cache-profile") {
             options.expert_cache_profile = next();
+        } else if (arg == "--expert-mode") {
+            options.expert_mode = next();
+            require(options.expert_mode == "resident" || options.expert_mode == "layered",
+                    "--expert-mode must be resident or layered");
         } else {
             throw std::invalid_argument("unknown argument " + arg);
         }
@@ -170,6 +175,8 @@ EngineOptions engine_options(const Options& options) {
     engine.use_cuda_graph   = options.graph;
     engine.expert_cache_mib = options.expert_cache_mib;
     engine.expert_cache_profile = options.expert_cache_profile;
+    engine.expert_mode = options.expert_mode == "layered" ? ninfer::ExpertMode::Layered
+                                                          : ninfer::ExpertMode::Resident;
     engine.speculative.backend      = ninfer::product::parse_speculative_backend(options.spec);
     engine.speculative.draft_tokens = options.draft_tokens;
     if (engine.speculative.backend == ninfer::SpeculativeBackend::DFlash2) {
@@ -353,6 +360,8 @@ Json run_bench(const Options& options) {
         std::uint64_t hits_sum    = 0;
         std::uint64_t misses_sum  = 0;
         std::uint64_t miss_bytes  = 0;
+        std::uint64_t tier_rounds_sum = 0;
+        std::uint64_t tier_swaps_sum  = 0;
         double ttft_sum           = 0.0;
         for (int index = 0; index < options.reps; ++index) {
             const MemorySummary before = engine.memory_summary();
@@ -387,6 +396,8 @@ Json run_bench(const Options& options) {
                 {"expert_miss_bytes", missed_bytes},
                 {"expert_hit_rate",
                  hits + misses == 0 ? 1.0 : static_cast<double>(hits) / static_cast<double>(hits + misses)},
+                {"expert_tier_rounds", after.expert_tier_rounds - before.expert_tier_rounds},
+                {"expert_tier_swaps", after.expert_tier_swaps - before.expert_tier_swaps},
                 {"acceptance", acceptance_json(result)},
             });
             decode_seconds_sum += result.timings.decode_seconds;
@@ -395,6 +406,8 @@ Json run_bench(const Options& options) {
             hits_sum += hits;
             misses_sum += misses;
             miss_bytes += missed_bytes;
+            tier_rounds_sum += after.expert_tier_rounds - before.expert_tier_rounds;
+            tier_swaps_sum += after.expert_tier_swaps - before.expert_tier_swaps;
         }
         const double reps_count = static_cast<double>(options.reps);
         cases.push_back(Json{
@@ -413,7 +426,9 @@ Json run_bench(const Options& options) {
               {"expert_hit_rate",
                hits_sum + misses_sum == 0
                    ? 1.0
-                   : static_cast<double>(hits_sum) / static_cast<double>(hits_sum + misses_sum)}}},
+                   : static_cast<double>(hits_sum) / static_cast<double>(hits_sum + misses_sum)},
+              {"expert_tier_rounds", tier_rounds_sum},
+              {"expert_tier_swaps", tier_swaps_sum}}},
         });
     }
 
@@ -434,6 +449,7 @@ Json run_bench(const Options& options) {
           {"kv_capacity", kKvCapacity},
           {"prefill_chunk", options.prefill_chunk},
           {"expert_cache_mib", 0},
+          {"expert_mode", options.expert_mode},
           {"max_concurrency", kMaxConcurrency},
           {"kv_cache", "MixedBf16Fp16"}}},
         {"cuda_runtime", std::to_string(runtime_version / 1000) + "." +

@@ -135,6 +135,7 @@ std::string usage_text(const char* argv0) {
             "       [--reasoning-effort low|medium|xhigh] [--vision]\n"
             "       [--cuda-graph|--no-cuda-graph]\n"
             "       [--prefix-cache] [--host-cache-mib N] [--expert-cache-mib auto|N]\n"
+            "       [--expert-mode resident|layered]\n"
             "\n"
            "Streams answer content to stdout and reasoning plus diagnostics to stderr.\n"
            "Structured message content accepts text, image/image_url, and video/video_url parts;\n"
@@ -175,7 +176,10 @@ std::string usage_text(const char* argv0) {
             "--expert-cache-mib auto|N sizes the per-rank expert residency cache of the "
             "qwen3.8-flash-next package; auto uses the routing-coverage target or the memory left "
             "after the other allocations, whichever is smaller, and an explicit N larger than that "
-            "budget is rejected at load.\n";
+            "budget is rejected at load.\n"
+            "--expert-mode resident|layered selects the expert residency policy (default resident). "
+            "layered adds routing-driven slot swaps only when no static profile freezes residency; "
+            "with --expert-cache-profile it is identical to resident.\n";
 }
 
 Options parse_options(int argc, char** argv) {
@@ -268,6 +272,15 @@ Options parse_options(int argc, char** argv) {
             options.expert_cache_mib = std::string_view(text) == "auto"
                 ? 0
                 : parse_u32(text, "expert-cache-mib", true);
+        } else if (arg == "--expert-mode") {
+            const std::string text = value(arg);
+            if (text == "resident") {
+                options.expert_mode = ExpertMode::Resident;
+            } else if (text == "layered") {
+                options.expert_mode = ExpertMode::Layered;
+            } else {
+                throw std::invalid_argument("--expert-mode must be resident or layered");
+            }
         } else if (arg == "--stop-token-id") {
             const std::uint32_t token = parse_u32(value(arg), "stop-token-id", true);
             if (token > static_cast<std::uint32_t>(std::numeric_limits<TokenId>::max())) {

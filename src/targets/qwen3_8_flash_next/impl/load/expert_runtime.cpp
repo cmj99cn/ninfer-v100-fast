@@ -254,7 +254,8 @@ void route_overlap_record(std::uint32_t rank, std::uint32_t layer, std::int32_t 
 
 ExpertRuntime::ExpertRuntime(const std::filesystem::path& artifact_path, int device,
                              std::uint32_t expert_begin, const ExpertCacheOptions& options,
-                             std::uint64_t available_bytes, qwen4_exp::TextResidentStats* stats)
+                             std::uint64_t available_bytes, qwen4_exp::TextResidentStats* stats,
+                             ExpertMode expert_mode)
     : device_(device), expert_begin_(expert_begin), stats_(stats),
       source_(artifact_path, kPairBytes),
       cache_(with_expert_begin(options, expert_begin), kPairBytes, available_bytes, source_) {
@@ -319,6 +320,20 @@ ExpertRuntime::ExpertRuntime(const std::filesystem::path& artifact_path, int dev
     refresh_lookup();
     CUDA_CHECK(cudaStreamSynchronize(copy_stream_));
     if (options.profile.has_value()) { prime_static_residency(); }
+    if (expert_mode == ExpertMode::Layered) {
+        std::vector<std::uint32_t> experts(kTextLayers, kRankExperts);
+        std::vector<std::uint32_t> pools(kTextLayers, 0);
+        tier_ = std::make_unique<ExpertTier>(std::move(experts), std::move(pools));
+        for (std::uint32_t layer = 0; layer < kTextLayers; ++layer) {
+            tier_->seed(layer, cache_.profile_counts(layer), kTierPairsPerPass);
+        }
+        // A static profile has already frozen the optimal zero-miss set. Keep the tier for route
+        // bookkeeping and admission, but execute none of its round swaps: this fork has no CPU
+        // expert kernel, so every miss and every swap use the same H2D bus and a swap can only
+        // evict an expert the frozen set still needs.
+        tier_swaps_enabled_ = !options.profile.has_value();
+        sync_tier_states();
+    }
     if (stats_ != nullptr) {
         stats_->expert_cache_bytes = cache_bytes();
         stats_->expert_scratch_bytes = scratch_bytes();
@@ -397,6 +412,122 @@ void ExpertRuntime::prime_static_residency() {
     frozen_ = true;
 }
 
+void ExpertRuntime::sync_tier_states() noexcept {
+    if (tier_ == nullptr) { return; }
+    for (std::uint32_t slot = 0; slot < cache_.residency(); ++slot) {
+        const auto [layer, expert] = cache_.resident_pair(slot);
+        if (layer < kTextLayers && expert < kRankExperts) {
+            tier_->set(layer, static_cast<std::int32_t>(expert), ExpertTier::State::Held);
+        }
+    }
+    tier_->set_free(0, cache_.free_slots());
+}
+
+void ExpertRuntime::note_tier_routes(std::uint32_t layer, const std::int32_t* ids, std::size_t count,
+                                     bool prompt) {
+    if (tier_ == nullptr || layer >= kTextLayers) { return; }
+    std::vector<std::uint32_t> counts(kRankExperts, 0);
+    std::vector<std::int32_t> local_ids;
+    local_ids.reserve(count);
+    const std::int32_t begin = static_cast<std::int32_t>(expert_begin_);
+    const std::int32_t end   = begin + static_cast<std::int32_t>(kRankExperts);
+    for (std::size_t index = 0; index < count; ++index) {
+        const std::int32_t id = ids[index];
+        if (id < begin || id >= end) { continue; }
+        const auto local = static_cast<std::uint32_t>(id - begin);
+        ++counts[static_cast<std::size_t>(local)];
+        local_ids.push_back(static_cast<std::int32_t>(local));
+    }
+    if (prompt) {
+        tier_->prompt(layer, counts, kTierPairsPerPass);
+        tier_prompt_pending_ = true;
+    } else {
+        tier_->route(layer, local_ids);
+    }
+}
+
+void ExpertRuntime::note_tier_admission(
+    std::uint32_t layer, const std::vector<std::pair<std::uint32_t, std::int32_t>>& needed) {
+    if (tier_ == nullptr || !tier_swaps_enabled_) { return; }
+    std::array<unsigned char, kRankExperts> busy{};
+    busy.fill(0);
+    for (const auto& [local, global] : needed) { busy[static_cast<std::size_t>(local)] = 1; }
+    for (const auto& [local, global] : needed) {
+        if (cache_.resident_slot(layer, local) >= 0) { continue; }
+        const auto victim = tier_->admission_victim(
+            layer, static_cast<std::int32_t>(local), 1.0F, busy);
+        if (victim.expert < 0 || victim.layer >= kTextLayers ||
+            static_cast<std::uint32_t>(victim.expert) >= kRankExperts) {
+            continue;
+        }
+        if (!cache_.evict(victim.layer, static_cast<std::uint32_t>(victim.expert))) { continue; }
+        tier_->set(victim.layer, victim.expert, ExpertTier::State::Out);
+        tier_->set_free(0, cache_.free_slots());
+    }
+}
+
+void ExpertRuntime::note_tier_held(
+    std::uint32_t layer, const std::vector<std::pair<std::uint32_t, std::int32_t>>& needed) {
+    if (tier_ == nullptr) { return; }
+    for (const auto& [local, global] : needed) {
+        if (cache_.resident_slot(layer, local) >= 0) {
+            tier_->set(layer, static_cast<std::int32_t>(local), ExpertTier::State::Held);
+        }
+    }
+    tier_->set_free(0, cache_.free_slots());
+}
+
+void ExpertRuntime::apply_tier_swaps(cudaStream_t stream) {
+    if (tier_ == nullptr || !tier_swaps_enabled_ || frozen_) { return; }
+    const ScopedDevice scope(device_);
+    auto round = tier_->end_pass();
+    if (!round.empty()) {
+        ++tier_rounds_;
+        tier_queue_.insert(tier_queue_.end(), round.begin(), round.end());
+    }
+    if (tier_prompt_pending_) {
+        auto settled = tier_->settle();
+        tier_queue_.insert(tier_queue_.end(), settled.begin(), settled.end());
+        tier_prompt_pending_ = false;
+    }
+    const std::uint32_t every = std::max<std::uint32_t>(tier_->options().every, 1);
+    const std::size_t share =
+        (static_cast<std::size_t>(kTierSwapsPerPass) + every - 1) / every;
+    const std::size_t take = std::min(share, tier_queue_.size());
+    bool started = false;
+    for (std::size_t index = 0; index < take; ++index) {
+        const auto& swap = tier_queue_[index];
+        if (swap.layer >= kTextLayers || swap.in < 0 ||
+            static_cast<std::uint32_t>(swap.in) >= kRankExperts) {
+            continue;
+        }
+        if (cache_.resident_slot(swap.layer, static_cast<std::uint32_t>(swap.in)) >= 0) {
+            tier_->set(swap.layer, swap.in, ExpertTier::State::Held);
+            continue;
+        }
+        if (swap.out >= 0) {
+            if (swap.out_layer >= kTextLayers ||
+                static_cast<std::uint32_t>(swap.out) >= kRankExperts) {
+                continue;
+            }
+            if (!cache_.evict(swap.out_layer, static_cast<std::uint32_t>(swap.out))) { continue; }
+            tier_->set(swap.out_layer, swap.out, ExpertTier::State::Out);
+        }
+        const std::uint32_t slot = cache_.install(swap.layer, static_cast<std::uint32_t>(swap.in));
+        tier_->set(swap.layer, swap.in, ExpertTier::State::Held);
+        launch_pull(swap.layer, static_cast<std::uint32_t>(swap.in), slot);
+        ++tier_swaps_;
+        started = true;
+    }
+    tier_queue_.erase(tier_queue_.begin(),
+                      tier_queue_.begin() + static_cast<std::ptrdiff_t>(take));
+    tier_->set_free(0, cache_.free_slots());
+    if (started) {
+        refresh_lookup();
+        CUDA_CHECK(cudaStreamWaitEvent(stream, copy_done_, 0));
+    }
+}
+
 void ExpertRuntime::record_route(std::uint32_t layer, const ops::MoeNvfp4RouteView& route,
                                  cudaStream_t stream) {
     const std::int32_t tokens = route.expert_ids.ne[1];
@@ -412,6 +543,7 @@ void ExpertRuntime::record_route(std::uint32_t layer, const ops::MoeNvfp4RouteVi
 void ExpertRuntime::prefetch_previous_round(cudaStream_t stream) {
     if (frozen_) { return; }
     const ScopedDevice scope(device_);
+    apply_tier_swaps(stream);
     if (prefetch_future_.valid()) { prefetch_future_.get(); }
     CUDA_CHECK(cudaMemcpyAsync(route_history_host_->data(), route_history_.p, kRouteHistoryBytes,
                                cudaMemcpyDeviceToHost, stream));
@@ -704,6 +836,8 @@ void ExpertRuntime::routed_launch(std::uint32_t layer, const Tensor& x,
             if (cache_.resident_slot(layer, local) < 0) { any_missing = true; }
         }
     }
+    note_tier_routes(layer, host_ids_.data(), host_ids_.size(), true);
+    if (!frozen_ && any_missing) { note_tier_admission(layer, needed); }
     if (frozen_ || !any_missing) {
         cache_.record_resident_lookups(static_cast<std::uint64_t>(needed.size()));
     } else {
@@ -729,6 +863,7 @@ void ExpertRuntime::routed_launch(std::uint32_t layer, const Tensor& x,
                 (void)cache_.find(layer, local);
             }
         }
+        note_tier_held(layer, needed);
         refresh_lookup();
         CUDA_CHECK(cudaStreamWaitEvent(stream, copy_done_, 0));
     }
@@ -740,6 +875,8 @@ void ExpertRuntime::routed_launch(std::uint32_t layer, const Tensor& x,
         stats_->expert_cache_hits       = stats.hits;
         stats_->expert_cache_misses     = stats.miss_count;
         stats_->expert_cache_miss_bytes = stats.miss_count * kPairBytes;
+        stats_->expert_tier_rounds      = tier_rounds_;
+        stats_->expert_tier_swaps       = tier_swaps_;
     }
 }
 
@@ -770,6 +907,7 @@ void ExpertRuntime::routed_finish(cudaStream_t stream) {
         CUDA_CHECK(probe_status);
     }
     const std::int32_t active_count = *probe_active_count_;
+    note_tier_routes(layer, probe_active_ids_, static_cast<std::size_t>(active_count), false);
     if (*probe_miss_count_ == 0) {
         cache_.record_resident_lookups(static_cast<std::uint64_t>(active_count));
         if (stats_ != nullptr) {
@@ -777,6 +915,8 @@ void ExpertRuntime::routed_finish(cudaStream_t stream) {
             stats_->expert_cache_hits       = stats.hits;
             stats_->expert_cache_misses     = stats.miss_count;
             stats_->expert_cache_miss_bytes = stats.miss_count * kPairBytes;
+            stats_->expert_tier_rounds      = tier_rounds_;
+            stats_->expert_tier_swaps       = tier_swaps_;
         }
         pending_.active = false;
         return;
@@ -795,6 +935,7 @@ void ExpertRuntime::routed_finish(cudaStream_t stream) {
     }
 
     CUDA_CHECK(cudaStreamWaitEvent(copy_stream_, down_done_, 0));
+    note_tier_admission(layer, needed);
     if (needed.size() > cache_.slots()) {
         throw std::logic_error("one layer selected more experts than the cache can hold");
     }
@@ -817,6 +958,7 @@ void ExpertRuntime::routed_finish(cudaStream_t stream) {
             (void)cache_.find(layer, local);
         }
     }
+    note_tier_held(layer, needed);
     refresh_lookup();
     CUDA_CHECK(cudaStreamWaitEvent(stream, copy_done_, 0));
     if (pending_.tokens == 1) {
@@ -849,6 +991,8 @@ void ExpertRuntime::routed_finish(cudaStream_t stream) {
         stats_->expert_cache_hits       = stats.hits;
         stats_->expert_cache_misses     = stats.miss_count;
         stats_->expert_cache_miss_bytes = stats.miss_count * kPairBytes;
+        stats_->expert_tier_rounds      = tier_rounds_;
+        stats_->expert_tier_swaps       = tier_swaps_;
     }
 }
 

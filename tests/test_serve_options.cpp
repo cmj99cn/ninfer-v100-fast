@@ -478,6 +478,16 @@ int main() {
                           pool_controls.fairness_aging_ms == 250,
                       "pool/HTTP scheduling options did not reach serving options");
 
+    const ServeOptions expert_default = parse({"ninfer-serve", "model.ninfer"});
+    failures += check(expert_default.expert_mode == ninfer::ExpertMode::Resident,
+                      "the serve expert mode is not resident by default");
+    const ServeOptions expert_layered =
+        parse({"ninfer-serve", "model.ninfer", "--expert-mode", "layered"});
+    failures += check(expert_layered.expert_mode == ninfer::ExpertMode::Layered,
+                      "--expert-mode layered did not reach serving options");
+    failures += check(serve_usage_text("ninfer-serve").find("--expert-mode") != std::string::npos,
+                      "--expert-mode is missing from the serving usage text");
+
     if (failures == 0) { std::cout << "ok\n"; }
     return failures == 0 ? 0 : 1;
 }

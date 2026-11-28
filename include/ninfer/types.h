@@ -94,6 +94,16 @@ struct SpeculativeOptions {
     ProposalHead proposal_head = ProposalHead::Full;
 };
 
+// Expert residency policy for the qwen3.8-flash-next package. `Resident` keeps the demand-filled
+// (or profile-frozen) slot set untouched. `Layered` adds routing-driven swaps between slots, but
+// with `--expert-cache-profile` it degrades to `Resident`: a static profile already freezes the
+// optimal zero-miss set, and in this fork every miss is an H2D copy plus GPU recompute, so swapping
+// that set out can only add bus traffic without moving any bytes off the bus.
+enum class ExpertMode : std::uint8_t {
+    Resident,
+    Layered,
+};
+
 // Content-addressed prefix-cache configuration. The cache stores reusable sequence states along
 // the prompt's block path so any request sharing a prefix can resume from the deepest surviving
 // boundary, independent of which session created it. This is device-only in the current milestone;
@@ -162,6 +172,9 @@ struct EngineOptions {
     // When set, the qwen3.8-flash-next package seeds its resident expert set from this static
     // profile and freezes the device lookup table. Empty keeps demand-filled residency.
     std::filesystem::path expert_cache_profile;
+    // `Layered` enables routing-driven expert swaps only without a static profile; otherwise the
+    // profile's frozen zero-miss set is preserved. Default `Resident` is the existing behavior.
+    ExpertMode expert_mode = ExpertMode::Resident;
     std::size_t media_cache_bytes = kDefaultMediaCacheBytes;
     std::size_t media_live_bytes  = kDefaultMediaLiveBytes;
     // Zero selects a bounded worker count from the detected host concurrency.
@@ -614,6 +627,10 @@ struct MemorySummary {
     std::uint64_t expert_cache_hits = 0;
     std::uint64_t expert_cache_misses = 0;
     std::uint64_t expert_cache_miss_bytes = 0;
+    // Routing-driven expert-tier rounds and slot swaps executed on this device (0 in resident mode
+    // and whenever a static profile freezes the residency).
+    std::uint64_t expert_tier_rounds = 0;
+    std::uint64_t expert_tier_swaps  = 0;
     // Pinned host staging the expert miss path copies through, per device. It is host memory, not
     // device residency, so it is reported separately from the device arenas and from the process
     // RSS peak below.

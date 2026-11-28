@@ -120,6 +120,23 @@ void check_speculative_companion() {
           "--spec none did not select the disabled backend");
 }
 
+void check_expert_mode() {
+    check(parse_cli(base()).expert_mode == ninfer::ExpertMode::Resident,
+          "--expert-mode is not resident by default");
+    check(parse_cli(with({"--expert-mode", "layered"})).expert_mode == ninfer::ExpertMode::Layered,
+          "--expert-mode layered did not reach the CLI options");
+    check(parse_cli(with({"--expert-mode", "resident"})).expert_mode == ninfer::ExpertMode::Resident,
+          "--expert-mode resident was not accepted");
+
+    bool invalid_rejected = false;
+    try {
+        (void)parse_cli(with({"--expert-mode", "other"}));
+    } catch (const std::invalid_argument&) {
+        invalid_rejected = true;
+    }
+    check(invalid_rejected, "an invalid --expert-mode value was accepted");
+}
+
 // The option surface is a contract with the operator, not only with the parser: an option that
 // parses but is undocumented is an option nobody finds.
 void check_documented() {
@@ -128,6 +145,8 @@ void check_documented() {
           "--ignore-eos is missing from the CLI usage text");
     check(usage.find("--draft-model") != std::string::npos,
           "--draft-model is missing from the CLI usage text");
+    check(usage.find("--expert-mode") != std::string::npos,
+          "--expert-mode is missing from the CLI usage text");
 }
 
 } // namespace
@@ -135,6 +154,7 @@ void check_documented() {
 int main() {
     check_ignore_eos();
     check_speculative_companion();
+    check_expert_mode();
     check_documented();
     if (failures != 0) {
         std::cerr << failures << " CLI option check(s) failed\n";

@@ -181,6 +181,14 @@ set_tests_properties(ninfer_flash_next_sharded_bindings_artifact_test PROPERTIES
 add_test(NAME ninfer_flash_next_sharded_bindings_views_test
   COMMAND ninfer_flash_next_sharded_bindings_test views)
 set_tests_properties(ninfer_flash_next_sharded_bindings_views_test PROPERTIES SKIP_RETURN_CODE 77)
+# Upstream ExpertTier policy oracle plus this fork's artifact byte oracle.
+ninfer_add_test(ninfer_expert_tier_test
+  SOURCES test_expert_tier.cpp
+  LIBRARIES ninfer_flash_next_package)
+target_link_libraries(ninfer_expert_tier_test PRIVATE CUDA::cudart)
+add_test(NAME ninfer_expert_tier_artifact_test COMMAND ninfer_expert_tier_test artifact)
+set_tests_properties(ninfer_expert_tier_artifact_test PROPERTIES SKIP_RETURN_CODE 77)
+
 # Host-only planning layer of the per-rank expert residency cache; the device layer is gated.
 ninfer_add_test(ninfer_flash_next_expert_cache_test
   SOURCES targets/qwen3_8_flash_next/test_expert_cache.cpp

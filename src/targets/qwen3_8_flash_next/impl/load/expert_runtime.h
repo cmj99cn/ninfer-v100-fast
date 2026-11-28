@@ -1,9 +1,11 @@
 #pragma once
 
 #include "core/arena.h"
+#include "core/expert_tier.h"
 #include "core/host_worker_pool.h"
 #include "core/tensor.h"
 #include "ninfer/ops/moe_nvfp4.h"
+#include <ninfer/types.h>
 #include "targets/qwen3_8_flash_next/impl/load/expert_cache.h"
 #include <ninfer/targets/qwen4_exp/model_view.h>
 
@@ -25,7 +27,8 @@ class ExpertRuntime {
 public:
     ExpertRuntime(const std::filesystem::path& artifact_path, int device,
                   std::uint32_t expert_begin, const ExpertCacheOptions& options,
-                  std::uint64_t available_bytes, qwen4_exp::TextResidentStats* stats);
+                  std::uint64_t available_bytes, qwen4_exp::TextResidentStats* stats,
+                  ExpertMode expert_mode);
 
     ExpertRuntime(const ExpertRuntime&)            = delete;
     ExpertRuntime& operator=(const ExpertRuntime&) = delete;
@@ -62,6 +65,8 @@ public:
         return static_cast<std::uint64_t>(kCopyStages + kPrefetchStages) * kPairBytes +
                lookup_host_->size() + route_history_host_->size() + kProbeBytes;
     }
+    [[nodiscard]] std::uint64_t tier_rounds() const noexcept { return tier_rounds_; }
+    [[nodiscard]] std::uint64_t tier_swaps() const noexcept { return tier_swaps_; }
 
 private:
     struct PendingRoute {
@@ -98,6 +103,17 @@ private:
     void publish_prefetch(std::uint32_t layer, cudaStream_t stream);
     void run_prefetch(std::vector<PrefetchJob> jobs);
     void run_prefetch_jobs(std::vector<PrefetchJob> jobs);
+
+    void sync_tier_states() noexcept;
+    void note_tier_routes(std::uint32_t layer, const std::int32_t* ids, std::size_t count,
+                          bool prompt);
+    void note_tier_admission(
+        std::uint32_t layer,
+        const std::vector<std::pair<std::uint32_t, std::int32_t>>& needed);
+    void note_tier_held(
+        std::uint32_t layer,
+        const std::vector<std::pair<std::uint32_t, std::int32_t>>& needed);
+    void apply_tier_swaps(cudaStream_t stream);
 
     int device_                              = 0;
     std::uint32_t expert_begin_              = 0;
@@ -138,6 +154,18 @@ private:
     bool prefetch_failed_ = false;
     std::vector<std::int32_t> host_ids_;
     std::vector<std::int32_t> overlap_ids_;
+    // Routing-driven tier. `tier_` exists in layered mode; `tier_swaps_enabled_` is false when a
+    // static profile is present, because profile residency is already frozen at zero misses and
+    // every swap in this fork would pay H2D without moving any miss bytes off the bus.
+    static constexpr float kTierPairsPerPass =
+        static_cast<float>(TextConfig::experts_per_token);
+    static constexpr std::uint32_t kTierSwapsPerPass = 16;
+    std::unique_ptr<ExpertTier> tier_;
+    bool tier_swaps_enabled_   = false;
+    bool tier_prompt_pending_  = false;
+    std::vector<ExpertTier::Swap> tier_queue_;
+    std::uint64_t tier_rounds_ = 0;
+    std::uint64_t tier_swaps_  = 0;
     bool frozen_                       = false;
     bool graph_mode_                   = false;
     std::int32_t* probe_host_          = nullptr;

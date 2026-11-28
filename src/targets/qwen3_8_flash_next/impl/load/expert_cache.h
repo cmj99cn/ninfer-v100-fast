@@ -107,6 +107,13 @@ public:
     void reserve(std::uint32_t count,
                  const std::vector<std::pair<std::uint32_t, std::uint32_t>>& protected_pairs);
     [[nodiscard]] std::uint32_t load(std::uint32_t layer, std::uint32_t expert);
+    // Tier-only slot operations. `install` places a routed-in pair without counting it as a miss;
+    // `evict` returns its slot to the free set so the miss path or a swap can reuse it immediately.
+    [[nodiscard]] std::uint32_t install(std::uint32_t layer, std::uint32_t expert);
+    [[nodiscard]] bool evict(std::uint32_t layer, std::uint32_t expert) noexcept;
+    [[nodiscard]] std::uint32_t free_slots() const noexcept;
+    // Static profile counts, per local expert of one layer. Empty/zero when no profile was loaded.
+    [[nodiscard]] std::span<const std::uint64_t> profile_counts(std::uint32_t layer) const noexcept;
     [[nodiscard]] std::uint32_t prefetch_place(std::uint32_t layer, std::uint32_t expert);
     void release_prefetch(std::uint32_t slot) noexcept;
     void note_prefetch_result(bool used) noexcept;
@@ -137,6 +144,7 @@ private:
     ExpertCachePlan plan_;
     HostPairSource& source_;
     std::vector<std::uint64_t> access_counts_;
+    std::vector<std::uint64_t> profile_counts_;
     std::vector<std::int32_t> slot_of_;
     std::vector<std::pair<std::uint32_t, std::uint32_t>> resident_;
     std::vector<std::uint8_t> reference_;

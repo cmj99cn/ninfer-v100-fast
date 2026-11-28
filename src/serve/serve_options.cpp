@@ -215,7 +215,7 @@ std::string serve_usage_text(const char* argv0) {
 
            "[--default-max-tokens N] "
              "[--vision] [--cuda-graph|--no-cuda-graph] [--no-prefix-reuse] [--prefix-cache] "
-              "[--host-cache-mib N] [--expert-cache-mib auto|N] [--expert-cache-profile PATH] [--lm-head-draft] [--no-thinking] [--preserve-thinking] "
+              "[--host-cache-mib N] [--expert-cache-mib auto|N] [--expert-cache-profile PATH] [--expert-mode resident|layered] [--lm-head-draft] [--no-thinking] [--preserve-thinking] "
             "[--chat-template-kwargs JSON] [--cors] "
            "[--temperature F] [--top-p F] [--top-k N] [--min-p F] [--presence-penalty F] "
            "[--frequency-penalty F] [--seed N] [--greedy]\n"
@@ -253,6 +253,9 @@ std::string serve_usage_text(const char* argv0) {
             "       qwen3.8-flash-next package; auto takes the smaller of the routing-skew\n"
             "       coverage target and the memory left after the other allocations, and an\n"
             "       explicit value above that budget is rejected at load.\n"
+            "       --expert-mode resident|layered selects the expert residency policy (default\n"
+            "       resident). layered adds routing-driven slot swaps only without a static\n"
+            "       profile; with --expert-cache-profile it is identical to resident.\n"
             "       --preserve-thinking retains closed-turn assistant reasoning in later prompts\n"
             "       --chat-template-kwargs sets default chat-template options as a JSON object, e.g.\n"
             "       '{\"preserve_thinking\": true, \"reasoning_effort\": \"low\"}'. Supported keys are\n"
@@ -479,6 +482,15 @@ ServeOptions parse_serve_options(int argc, char** argv) {
                 : static_cast<std::uint32_t>(parse_nonnegative_int(value, "expert-cache-mib"));
         } else if (arg == "--expert-cache-profile") {
             options.expert_cache_profile = require_value("--expert-cache-profile");
+        } else if (arg == "--expert-mode") {
+            const char* text = require_value("--expert-mode");
+            if (std::string_view(text) == "resident") {
+                options.expert_mode = ExpertMode::Resident;
+            } else if (std::string_view(text) == "layered") {
+                options.expert_mode = ExpertMode::Layered;
+            } else {
+                throw std::invalid_argument("--expert-mode must be resident or layered");
+            }
         } else if (arg == "--lm-head-draft") {
             options.speculative.proposal_head = ProposalHead::Optimized;
         } else if (arg == "--no-thinking") {
