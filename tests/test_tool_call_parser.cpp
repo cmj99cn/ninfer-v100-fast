@@ -268,6 +268,195 @@ int test_incremental_filter_drops_truncated_call() {
     return failures;
 }
 
+// The oracle cases below are independently written (not transcribed) from the Qwen tool-call
+// grammar, informed by Neroued/ninfer commit 40dec5ff
+// (tests/models/common/qwen/test_tool_call_parser.cpp, Apache-2.0). Expected values come from that
+// grammar, never from this repository's parser output. The Flash-Next dialect cases extend the
+// oracle to the relaxed framing this checkpoint emits. Note that
+// test_oracle_incomplete_header_is_not_a_call expects a text fallback here, whereas the upstream
+// analogue surfaces a request error; this fork's contract has no such request-error path.
+
+ninfer::serve::ToolArgumentTypeContracts make_oracle_contract(
+    const std::string& tool, const std::vector<std::pair<std::string, bool>>& parameters) {
+    Json properties = Json::object();
+    Json required   = Json::array();
+    for (const auto& [name, string_typed] : parameters) {
+        properties[name] = Json{{"type", string_typed ? "string" : "integer"}};
+        required.push_back(name);
+    }
+    ninfer::serve::GenerationRequest request;
+    request.tools.push_back({tool, "",
+                             Json{{"type", "object"}, {"properties", properties},
+                                  {"required", required}}
+                                 .dump(),
+                             "", false});
+    request.tool_choice.mode = ninfer::serve::ToolChoiceMode::Auto;
+    return ninfer::serve::build_tool_argument_type_contracts(request);
+}
+
+int test_oracle_typed_values_and_whitespace() {
+    const auto contracts = make_oracle_contract(
+        "configure", {{"content", true}, {"truthy", false}, {"nullish", false}, {"windows", true}});
+    const ninfer::serve::ParsedToolCallOutput parsed = ninfer::serve::parse_qwen_tool_call_output(
+        "<tool_call>\n"
+        "<function=configure>\n"
+        "<parameter=content>\n  {\"x\":1}\n\n</parameter>\n"
+        "<parameter=truthy>\ntrue\n</parameter>\n"
+        "<parameter=nullish>\nnull\n</parameter>\n"
+        "<parameter=windows>\r\n  value  \r\n</parameter>\n"
+        "</function>\n"
+        "</tool_call>",
+        64, contracts);
+    int failures = 0;
+    failures += check(parsed.is_tool_call_response, "oracle: typed call recognized");
+    failures += check(parsed.tool_calls.size() == 1, "oracle: one call");
+    if (parsed.tool_calls.size() != 1) { return failures; }
+    const Json args = Json::parse(parsed.tool_calls[0].arguments_json);
+    failures += check(args.at("content").is_string() && args.at("content") == "  {\"x\":1}\n",
+                      "oracle: JSON-looking content stays a string under string contract");
+    failures += check(args.at("truthy") == true, "oracle: JSON boolean");
+    failures += check(args.at("nullish").is_null(), "oracle: JSON null");
+    failures += check(args.at("windows") == "  value  ", "oracle: CRLF framing removed");
+    return failures;
+}
+
+int test_oracle_nested_parameter_text() {
+    const auto contracts = make_oracle_contract("bash", {{"command", true}});
+    const std::string command = "pattern='<parameter=inner>' then echo '<tool_call>'";
+    const Json encoded        = Json(command);
+    const std::string text =
+        "<tool_call>\n<function=bash>\n<parameter=command>\n" + command +
+        "\n</parameter>\n</function>\n</tool_call>";
+    const ninfer::serve::ParsedToolCallOutput parsed =
+        ninfer::serve::parse_qwen_tool_call_output(text, 64, contracts);
+    int failures = 0;
+    failures += check(parsed.is_tool_call_response, "oracle: nested markers are literal payload");
+    if (!parsed.is_tool_call_response) { return failures; }
+    const Json args = Json::parse(parsed.tool_calls[0].arguments_json);
+    failures += check(args.at("command") == encoded, "oracle: nested markers round-trip verbatim");
+    return failures;
+}
+
+int test_oracle_incomplete_header_is_not_a_call() {
+    const std::string text = "prefix  \n<tool_call>\n<function=missing>";
+    const ninfer::serve::ParsedToolCallOutput parsed =
+        ninfer::serve::parse_qwen_tool_call_output(text, 64);
+    int failures = 0;
+    failures += check(!parsed.is_tool_call_response, "oracle: incomplete header is text");
+    failures += check(parsed.content == text, "oracle: incomplete header keeps all bytes");
+    return failures;
+}
+
+int test_dialect_newline_framing() {
+    const auto contracts = make_oracle_contract("get_weather", {{"city", true}});
+    const ninfer::serve::ParsedToolCallOutput parsed = ninfer::serve::parse_qwen_tool_call_output(
+        "<tool_call>\n<function=get_weather\n<parameter=city\nParis\n</parameter>\n"
+        "</function>\n</tool_call>",
+        64, contracts);
+    int failures = 0;
+    failures += check(parsed.is_tool_call_response, "dialect: newline framing parsed");
+    if (!parsed.is_tool_call_response) { return failures; }
+    failures += check(parsed.tool_calls.size() == 1, "dialect: one call");
+    failures += check(parsed.tool_calls[0].name == "get_weather", "dialect: function name");
+    const Json args = Json::parse(parsed.tool_calls[0].arguments_json);
+    failures += check(args == Json{{"city", "Paris"}}, "dialect: string-typed city argument");
+    failures += check(parsed.content.empty(), "dialect: tool XML withheld from content");
+    return failures;
+}
+
+int test_dialect_value_wrapper_and_closer() {
+    const auto contracts = make_oracle_contract("get_weather", {{"city", true}});
+    const ninfer::serve::ParsedToolCallOutput parsed = ninfer::serve::parse_qwen_tool_call_output(
+        "<tool_call>\n<function=get_weather\n<parameter=city\nvalue=\"Paris\"\n"
+        "</parameter=\n</function>\n</tool_call>",
+        64, contracts);
+    int failures = 0;
+    failures += check(parsed.is_tool_call_response, "dialect: value wrapper parsed");
+    if (!parsed.is_tool_call_response) { return failures; }
+    const Json args = Json::parse(parsed.tool_calls[0].arguments_json);
+    failures += check(args == Json{{"city", "Paris"}}, "dialect: value=\"...\" unwrapped");
+    return failures;
+}
+
+int test_dialect_bare_parameter_tag() {
+    const auto contracts = make_oracle_contract("mkdir", {{"dir_name", true}});
+    const ninfer::serve::ParsedToolCallOutput parsed = ninfer::serve::parse_qwen_tool_call_output(
+        "<tool_call>\n<function=mkdir>\n<dir_name>\ntemp\n</parameter=\n"
+        "</function>\n</tool_call>",
+        64, contracts);
+    int failures = 0;
+    failures += check(parsed.is_tool_call_response, "dialect: bare parameter tag parsed");
+    if (!parsed.is_tool_call_response) { return failures; }
+    const Json args = Json::parse(parsed.tool_calls[0].arguments_json);
+    failures += check(args == Json{{"dir_name", "temp"}}, "dialect: bare tag argument");
+    return failures;
+}
+
+int test_dialect_draft_decorated_name() {
+    const auto contracts = make_oracle_contract("get_weather", {{"city", true}});
+    const ninfer::serve::ParsedToolCallOutput parsed = ninfer::serve::parse_qwen_tool_call_output(
+        "<tool_call>\n<function=call:default:call:get_weather:call:get_weather:0>\n"
+        "<parameter=city>\nParis\n</parameter=\n</function>\n</tool_call>",
+        64, contracts);
+    int failures = 0;
+    failures += check(parsed.is_tool_call_response, "dialect: decorated name parsed");
+    if (!parsed.is_tool_call_response) { return failures; }
+    failures += check(parsed.tool_calls[0].name == "get_weather", "dialect: declared name recovered");
+    const Json args = Json::parse(parsed.tool_calls[0].arguments_json);
+    failures += check(args == Json{{"city", "Paris"}}, "dialect: recovered call arguments");
+    return failures;
+}
+
+int test_dialect_drops_undeclared_parameters() {
+    const auto contracts = make_oracle_contract("get_weather", {{"city", true}});
+    const ninfer::serve::ParsedToolCallOutput parsed = ninfer::serve::parse_qwen_tool_call_output(
+        "<tool_call>\n<function=get_weather\n<parameter=city: Paris\n</parameter>\n"
+        "<parameter=example_parameter_1\nvalue_1\n</parameter>\n</function>\n</tool_call>",
+        64, contracts);
+    int failures = 0;
+    failures += check(parsed.is_tool_call_response, "dialect: example params skipped");
+    if (!parsed.is_tool_call_response) { return failures; }
+    const Json args = Json::parse(parsed.tool_calls[0].arguments_json);
+    failures += check(args == Json{{"city", "Paris"}}, "dialect: only declared parameters survive");
+    return failures;
+}
+
+int test_dialect_answer_array() {
+    const auto contracts = make_oracle_contract("mkdir", {{"dir_name", true}});
+    const std::string text =
+        "[\n  [\n    \"<tool_call>\\n<function=mkdir>\\n<dir_name>\\ntemp\\n</parameter=\\n"
+        "</function>\\n</tool_call>\"\n  ],\n  [\n    \"\"\n  ]\n]";
+    const ninfer::serve::ParsedToolCallOutput parsed =
+        ninfer::serve::parse_qwen_tool_call_output(text, 64, contracts);
+    int failures = 0;
+    failures += check(parsed.is_tool_call_response, "dialect: BFCL answer array unwrapped");
+    if (!parsed.is_tool_call_response) { return failures; }
+    failures += check(parsed.tool_calls.size() == 1, "dialect: first answer group only");
+    failures += check(parsed.tool_calls[0].name == "mkdir", "dialect: answer array call name");
+    const Json args = Json::parse(parsed.tool_calls[0].arguments_json);
+    failures += check(args == Json{{"dir_name", "temp"}}, "dialect: answer array arguments");
+    failures += check(parsed.content.empty(), "dialect: answer array withheld from content");
+    return failures;
+}
+
+int test_dialect_multiple_calls() {
+    const auto contracts = make_oracle_contract("get_weather", {{"city", true}});
+    const ninfer::serve::ParsedToolCallOutput parsed = ninfer::serve::parse_qwen_tool_call_output(
+        "<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n"
+        "</function>\n</tool_call>\n<tool_call>\n<function=get_weather\n<parameter=city\nRome\n"
+        "</parameter=\n</function>\n</tool_call>",
+        64, contracts);
+    int failures = 0;
+    failures += check(parsed.is_tool_call_response && parsed.tool_calls.size() == 2,
+                      "dialect: canonical and relaxed calls both parsed");
+    if (parsed.tool_calls.size() != 2) { return failures; }
+    const Json first  = Json::parse(parsed.tool_calls[0].arguments_json);
+    const Json second = Json::parse(parsed.tool_calls[1].arguments_json);
+    failures += check(first == Json{{"city", "Paris"}}, "dialect: first call arguments");
+    failures += check(second == Json{{"city", "Rome"}}, "dialect: second call arguments");
+    return failures;
+}
+
 } // namespace
 
 int main() {
@@ -284,6 +473,16 @@ int main() {
     failures += test_incremental_filter_valid_tool();
     failures += test_incremental_filter_fallback();
     failures += test_incremental_filter_drops_truncated_call();
+    failures += test_oracle_typed_values_and_whitespace();
+    failures += test_oracle_nested_parameter_text();
+    failures += test_oracle_incomplete_header_is_not_a_call();
+    failures += test_dialect_newline_framing();
+    failures += test_dialect_value_wrapper_and_closer();
+    failures += test_dialect_bare_parameter_tag();
+    failures += test_dialect_draft_decorated_name();
+    failures += test_dialect_drops_undeclared_parameters();
+    failures += test_dialect_answer_array();
+    failures += test_dialect_multiple_calls();
     if (failures == 0) { std::cout << "ok\n"; }
     return failures == 0 ? 0 : 1;
 }

@@ -1,5 +1,7 @@
 #include "serve/tool_call_parser.h"
 
+#include "frontend/qwen_tool_call_parser.h"
+
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
@@ -266,6 +268,54 @@ ParsedToolCallOutput fallback(const std::string& text) {
     return out;
 }
 
+// The established strict Qwen XML path stays authoritative: canonical responses are handled
+// above exactly as before. A response that fails the strict grammar is given one structured
+// second pass with the upstream-derived relaxed parser before it is declared ordinary text.
+ParsedToolCallOutput relaxed_fallback(const std::string& text, std::size_t max_tool_name_length,
+                                      const ToolArgumentTypeContracts& contracts,
+                                      bool drop_unterminated) {
+    if (text.find("<tool_call>") == std::string::npos) { return fallback(text); }
+
+    ninfer::qwen_frontend::QwenToolShapeContracts shapes;
+    shapes.tools.reserve(contracts.tools.size());
+    for (const auto& tool : contracts.tools) {
+        ninfer::qwen_frontend::QwenToolShapeContract shaped;
+        shaped.name = tool.name;
+        shaped.parameters.reserve(tool.parameters.size());
+        for (const auto& parameter : tool.parameters) {
+            shaped.parameters.push_back({
+                parameter.name,
+                parameter.encoding == ToolArgumentTypeContracts::Encoding::String
+                    ? ninfer::qwen_frontend::QwenToolValueContract::Encoding::String
+                    : ninfer::qwen_frontend::QwenToolValueContract::Encoding::Json});
+        }
+        shapes.tools.push_back(std::move(shaped));
+    }
+
+    ninfer::qwen_frontend::QwenToolTextOutput parsed =
+        ninfer::qwen_frontend::parse_qwen_tool_call_dialect(text, max_tool_name_length, shapes);
+    if (!parsed.is_tool_call_response) {
+        if (drop_unterminated && parsed.unterminated) {
+            ParsedToolCallOutput out;
+            out.unterminated_tool_call = true;
+            out.content                = std::move(parsed.content);
+            return out;
+        }
+        return fallback(text);
+    }
+
+    ParsedToolCallOutput out;
+    out.is_tool_call_response = true;
+    out.content               = std::move(parsed.content);
+    out.tool_calls.reserve(parsed.calls.size());
+    for (auto& call : parsed.calls) {
+        out.tool_calls.push_back(ToolCall{.id             = new_tool_call_id(),
+                                          .name           = std::move(call.name),
+                                          .arguments_json = std::move(call.arguments_json)});
+    }
+    return out;
+}
+
 } // namespace
 
 ToolArgumentTypeContracts build_tool_argument_type_contracts(const GenerationRequest& request) {
@@ -302,14 +352,18 @@ ParsedToolCallOutput parse_qwen_tool_call_output(const std::string& text,
     while (pos < text.size()) {
         skip_ws(text, pos);
         if (pos >= text.size()) { break; }
-        if (!starts_with_at(text, pos, kToolOpen)) { return fallback(text); }
+        if (!starts_with_at(text, pos, kToolOpen)) {
+            return relaxed_fallback(text, max_tool_name_length, contracts, drop_unterminated);
+        }
         const std::size_t inner_begin = pos + kToolOpen.size();
         const std::size_t close       = text.find(kToolClose, inner_begin);
         if (close == std::string::npos) {
             // The opening tag is never closed: the generation was cut off inside the call. A
             // truncated call is not a complete response, so it cannot be parsed; report it and
             // keep only the text that precedes it when the caller asked to drop it.
-            if (!drop_unterminated) { return fallback(text); }
+            if (!drop_unterminated) {
+                return relaxed_fallback(text, max_tool_name_length, contracts, drop_unterminated);
+            }
             out.unterminated_tool_call = true;
             out.is_tool_call_response  = !out.tool_calls.empty();
             return out;
@@ -317,13 +371,15 @@ ParsedToolCallOutput parse_qwen_tool_call_output(const std::string& text,
         ToolCall call;
         if (!parse_one_tool_call(std::string_view(text).substr(inner_begin, close - inner_begin),
                                  max_tool_name_length, contracts, call)) {
-            return fallback(text);
+            return relaxed_fallback(text, max_tool_name_length, contracts, drop_unterminated);
         }
         out.tool_calls.push_back(std::move(call));
         pos = close + kToolClose.size();
     }
 
-    if (out.tool_calls.empty()) { return fallback(text); }
+    if (out.tool_calls.empty()) {
+        return relaxed_fallback(text, max_tool_name_length, contracts, drop_unterminated);
+    }
     out.is_tool_call_response = true;
     return out;
 }

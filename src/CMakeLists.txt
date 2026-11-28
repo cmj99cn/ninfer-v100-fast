@@ -410,6 +410,7 @@ ninfer_internal_includes(ninfer_text)
 add_library(ninfer_qwen_frontend STATIC
   frontend/chat_template.cpp
   frontend/digest.cpp
+  frontend/qwen_tool_call_parser.cpp
   frontend/tokenizer.cpp)
 ninfer_internal_includes(ninfer_qwen_frontend)
 target_link_libraries(ninfer_qwen_frontend PUBLIC ninfer_text)
@@ -504,5 +505,5 @@ if(NINFER_BUILD_SERVE)
     ${PROJECT_SOURCE_DIR}/third_party/cpp-httplib)
   target_link_libraries(ninfer_serve
     PUBLIC ninfer_engine Threads::Threads
-    PRIVATE ninfer_media_acquire CUDA::cudart)
+    PRIVATE ninfer_media_acquire ninfer_qwen_frontend CUDA::cudart)
 endif()
