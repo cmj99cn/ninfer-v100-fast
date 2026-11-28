@@ -708,6 +708,7 @@ set(ninfer_op_tests
   vision_attention
   sampling
   scalar
+  moe_expert_cpu
   cast
   scatter
   position)
