@@ -215,7 +215,7 @@ std::string serve_usage_text(const char* argv0) {
 
            "[--default-max-tokens N] "
              "[--vision] [--cuda-graph|--no-cuda-graph] [--no-prefix-reuse] [--prefix-cache] "
-              "[--host-cache-mib N] [--expert-cache-mib auto|N] [--expert-cache-profile PATH] [--expert-mode resident|layered] [--lm-head-draft] [--no-thinking] [--preserve-thinking] "
+              "[--host-cache-mib N] [--expert-cache-mib auto|N] [--expert-cache-profile PATH] [--expert-mode resident|layered] [--expert-residency device|host|disk] [--expert-host-mib N] [--lm-head-draft] [--no-thinking] [--preserve-thinking] "
             "[--chat-template-kwargs JSON] [--cors] "
            "[--temperature F] [--top-p F] [--top-k N] [--min-p F] [--presence-penalty F] "
            "[--frequency-penalty F] [--seed N] [--greedy]\n"
@@ -256,6 +256,11 @@ std::string serve_usage_text(const char* argv0) {
             "       --expert-mode resident|layered selects the expert residency policy (default\n"
             "       resident). layered adds routing-driven slot swaps only without a static\n"
             "       profile; with --expert-cache-profile it is identical to resident.\n"
+            "       --expert-residency device|host|disk selects where the Flash-Next expert code/scale\n"
+            "       bytes come from (default device, the existing artifact-backed miss path); host\n"
+            "       pre-reads a pinned host arena and disk names the artifact-backed path explicitly.\n"
+            "       --expert-host-mib N sizes the pinned arena (default 4096); pairs outside it fall\n"
+            "       back to the artifact. All three modes produce the same tokens.\n"
             "       --preserve-thinking retains closed-turn assistant reasoning in later prompts\n"
             "       --chat-template-kwargs sets default chat-template options as a JSON object, e.g.\n"
             "       '{\"preserve_thinking\": true, \"reasoning_effort\": \"low\"}'. Supported keys are\n"
@@ -491,6 +496,20 @@ ServeOptions parse_serve_options(int argc, char** argv) {
             } else {
                 throw std::invalid_argument("--expert-mode must be resident or layered");
             }
+        } else if (arg == "--expert-residency") {
+            const char* text = require_value("--expert-residency");
+            if (std::string_view(text) == "device") {
+                options.expert_residency = ExpertResidency::Device;
+            } else if (std::string_view(text) == "host") {
+                options.expert_residency = ExpertResidency::Host;
+            } else if (std::string_view(text) == "disk") {
+                options.expert_residency = ExpertResidency::Disk;
+            } else {
+                throw std::invalid_argument("--expert-residency must be device, host or disk");
+            }
+        } else if (arg == "--expert-host-mib") {
+            options.expert_host_mib = static_cast<std::uint32_t>(
+                parse_nonnegative_int(require_value("--expert-host-mib"), "expert-host-mib"));
         } else if (arg == "--lm-head-draft") {
             options.speculative.proposal_head = ProposalHead::Optimized;
         } else if (arg == "--no-thinking") {

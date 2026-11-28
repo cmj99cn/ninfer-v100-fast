@@ -7,6 +7,7 @@
 #include "ninfer/ops/moe_nvfp4.h"
 #include <ninfer/types.h>
 #include "targets/qwen3_8_flash_next/impl/load/expert_cache.h"
+#include "targets/qwen3_8_flash_next/impl/load/expert_host_arena.h"
 #include <ninfer/targets/qwen4_exp/model_view.h>
 
 #include <cuda_runtime.h>
@@ -18,6 +19,7 @@
 #include <future>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <utility>
 #include <vector>
 
@@ -27,8 +29,9 @@ class ExpertRuntime {
 public:
     ExpertRuntime(const std::filesystem::path& artifact_path, int device,
                   std::uint32_t expert_begin, const ExpertCacheOptions& options,
-                  std::uint64_t available_bytes, qwen4_exp::TextResidentStats* stats,
-                  ExpertMode expert_mode);
+                   std::uint64_t available_bytes, qwen4_exp::TextResidentStats* stats,
+                   ExpertMode expert_mode, ExpertResidency residency,
+                   std::uint32_t host_arena_mib);
 
     ExpertRuntime(const ExpertRuntime&)            = delete;
     ExpertRuntime& operator=(const ExpertRuntime&) = delete;
@@ -63,7 +66,8 @@ public:
     }
     [[nodiscard]] std::uint64_t host_bytes() const noexcept {
         return static_cast<std::uint64_t>(kCopyStages + kPrefetchStages) * kPairBytes +
-               lookup_host_->size() + route_history_host_->size() + kProbeBytes;
+               lookup_host_->size() + route_history_host_->size() + kProbeBytes +
+               (arena_ != nullptr ? arena_->bytes() : 0);
     }
     [[nodiscard]] std::uint64_t tier_rounds() const noexcept { return tier_rounds_; }
     [[nodiscard]] std::uint64_t tier_swaps() const noexcept { return tier_swaps_; }
@@ -96,6 +100,7 @@ private:
         static_cast<std::size_t>(kTextLayers) * kRouteHistoryStride;
 
     void launch_pull(std::uint32_t layer, std::uint32_t expert, std::uint32_t slot);
+    void read_pair(std::uint32_t layer, std::uint32_t expert, std::span<std::byte> destination);
     void refresh_lookup();
     void build_lookup();
     void record_route(std::uint32_t layer, const ops::MoeNvfp4RouteView& route,
@@ -120,6 +125,9 @@ private:
     qwen4_exp::TextResidentStats* stats_     = nullptr;
     HostPairSource source_;
     ExpertCache cache_;
+    // Non-null only in ExpertResidency::Host. Every pair pull reads from it when the pair is
+    // present and falls back to `source_` otherwise; the bytes are identical either way.
+    std::unique_ptr<HostExpertArena> arena_;
     std::array<std::unique_ptr<PinnedHostBuffer>, kCopyStages> staging_;
     std::array<cudaEvent_t, kCopyStages> stage_ready_{};
     std::uint32_t stage_cursor_              = 0;

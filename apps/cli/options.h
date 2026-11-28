@@ -49,6 +49,9 @@ struct Options {
     std::uint32_t expert_cache_mib = 0;
     // --expert-mode resident|layered; layered degrades to resident with a static profile.
     ExpertMode expert_mode = ExpertMode::Resident;
+    // --expert-residency device|host|disk and the host mode's pinned arena budget.
+    ExpertResidency expert_residency = ExpertResidency::Device;
+    std::uint32_t expert_host_mib = 4096;
 
     bool raw_output      = false;
     bool print_token_ids = false;

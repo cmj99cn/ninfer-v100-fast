@@ -72,6 +72,10 @@ struct ServeOptions {
     std::uint32_t expert_cache_mib = 0; // --expert-cache-mib: per-rank expert residency cache in MiB; `auto` keeps the automatic plan
     std::string expert_cache_profile;   // --expert-cache-profile: static residency seed for the Flash-Next expert cache
     ExpertMode expert_mode = ExpertMode::Resident; // --expert-mode: resident (default) or layered
+    // --expert-residency: device (default), host or disk; the host arena budget comes from
+    // --expert-host-mib (MiB). All modes land the same expert bytes.
+    ExpertResidency expert_residency = ExpertResidency::Device;
+    std::uint32_t expert_host_mib = 4096;
     bool enable_thinking =
         true; // default thinking mode for the generation prompt (--no-thinking opts out)
     bool preserve_thinking = false;

@@ -52,6 +52,8 @@ struct Options {
     std::vector<TokenId> target_tokens;
     std::string expert_cache_profile;
     std::string expert_mode = "resident";
+    std::string expert_residency = "device";
+    std::uint32_t expert_host_mib = 4096;
 };
 
 void require(bool condition, const std::string& message) {
@@ -144,6 +146,13 @@ Options parse_options(int argc, char** argv) {
             options.expert_mode = next();
             require(options.expert_mode == "resident" || options.expert_mode == "layered",
                     "--expert-mode must be resident or layered");
+        } else if (arg == "--expert-residency") {
+            options.expert_residency = next();
+            require(options.expert_residency == "device" || options.expert_residency == "host" ||
+                        options.expert_residency == "disk",
+                    "--expert-residency must be device, host or disk");
+        } else if (arg == "--expert-host-mib") {
+            options.expert_host_mib = static_cast<std::uint32_t>(std::stoul(next()));
         } else {
             throw std::invalid_argument("unknown argument " + arg);
         }
@@ -177,6 +186,12 @@ EngineOptions engine_options(const Options& options) {
     engine.expert_cache_profile = options.expert_cache_profile;
     engine.expert_mode = options.expert_mode == "layered" ? ninfer::ExpertMode::Layered
                                                           : ninfer::ExpertMode::Resident;
+    engine.expert_residency = options.expert_residency == "host"
+                                  ? ninfer::ExpertResidency::Host
+                                  : options.expert_residency == "disk"
+                                        ? ninfer::ExpertResidency::Disk
+                                        : ninfer::ExpertResidency::Device;
+    engine.expert_host_mib = options.expert_host_mib;
     engine.speculative.backend      = ninfer::product::parse_speculative_backend(options.spec);
     engine.speculative.draft_tokens = options.draft_tokens;
     if (engine.speculative.backend == ninfer::SpeculativeBackend::DFlash2) {
@@ -450,6 +465,8 @@ Json run_bench(const Options& options) {
           {"prefill_chunk", options.prefill_chunk},
           {"expert_cache_mib", 0},
           {"expert_mode", options.expert_mode},
+          {"expert_residency", options.expert_residency},
+          {"expert_host_mib", options.expert_host_mib},
           {"max_concurrency", kMaxConcurrency},
           {"kv_cache", "MixedBf16Fp16"}}},
         {"cuda_runtime", std::to_string(runtime_version / 1000) + "." +

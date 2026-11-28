@@ -137,6 +137,31 @@ void check_expert_mode() {
     check(invalid_rejected, "an invalid --expert-mode value was accepted");
 }
 
+void check_expert_residency() {
+    check(parse_cli(base()).expert_residency == ninfer::ExpertResidency::Device,
+          "--expert-residency is not device by default");
+    check(parse_cli(base()).expert_host_mib == 4096, "the host arena budget is not 4096 by default");
+    check(parse_cli(with({"--expert-residency", "host"})).expert_residency ==
+              ninfer::ExpertResidency::Host,
+          "--expert-residency host did not reach the CLI options");
+    check(parse_cli(with({"--expert-residency", "disk"})).expert_residency ==
+              ninfer::ExpertResidency::Disk,
+          "--expert-residency disk did not reach the CLI options");
+    check(parse_cli(with({"--expert-residency", "device"})).expert_residency ==
+              ninfer::ExpertResidency::Device,
+          "--expert-residency device was not accepted");
+    check(parse_cli(with({"--expert-host-mib", "128"})).expert_host_mib == 128,
+          "--expert-host-mib did not reach the CLI options");
+
+    bool invalid_rejected = false;
+    try {
+        (void)parse_cli(with({"--expert-residency", "other"}));
+    } catch (const std::invalid_argument&) {
+        invalid_rejected = true;
+    }
+    check(invalid_rejected, "an invalid --expert-residency value was accepted");
+}
+
 // The option surface is a contract with the operator, not only with the parser: an option that
 // parses but is undocumented is an option nobody finds.
 void check_documented() {
@@ -147,6 +172,10 @@ void check_documented() {
           "--draft-model is missing from the CLI usage text");
     check(usage.find("--expert-mode") != std::string::npos,
           "--expert-mode is missing from the CLI usage text");
+    check(usage.find("--expert-residency") != std::string::npos,
+          "--expert-residency is missing from the CLI usage text");
+    check(usage.find("--expert-host-mib") != std::string::npos,
+          "--expert-host-mib is missing from the CLI usage text");
 }
 
 } // namespace
@@ -155,6 +184,7 @@ int main() {
     check_ignore_eos();
     check_speculative_companion();
     check_expert_mode();
+    check_expert_residency();
     check_documented();
     if (failures != 0) {
         std::cerr << failures << " CLI option check(s) failed\n";

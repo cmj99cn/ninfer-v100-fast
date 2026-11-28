@@ -1459,7 +1459,8 @@ void LoadedModelData::allocate_expert_cache(const EngineOptions& options,
         experts_[slot] = std::make_unique<ExpertRuntime>(
             options.artifact_path, execution.dev[slot]->device,
             static_cast<std::uint32_t>(rank) * kRankExperts, cache_options, free_bytes,
-            &resident_[slot], options.expert_mode);
+            &resident_[slot], options.expert_mode, options.expert_residency,
+            options.expert_host_mib);
         auto& view = views_.views[slot];
         for (std::size_t layer = 0; layer < TextConfig::layers; ++layer) {
             view.layers[layer].post_mixer.cache = experts_[slot].get();

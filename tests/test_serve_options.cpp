@@ -488,6 +488,25 @@ int main() {
     failures += check(serve_usage_text("ninfer-serve").find("--expert-mode") != std::string::npos,
                       "--expert-mode is missing from the serving usage text");
 
+    failures += check(expert_default.expert_residency == ninfer::ExpertResidency::Device,
+                      "the serve expert residency is not device by default");
+    failures += check(expert_default.expert_host_mib == 4096,
+                      "the serve host arena budget is not 4096 by default");
+    const ServeOptions expert_host =
+        parse({"ninfer-serve", "model.ninfer", "--expert-residency", "host", "--expert-host-mib", "128"});
+    failures += check(expert_host.expert_residency == ninfer::ExpertResidency::Host &&
+                          expert_host.expert_host_mib == 128,
+                      "--expert-residency host / --expert-host-mib did not reach serving options");
+    const ServeOptions expert_disk =
+        parse({"ninfer-serve", "model.ninfer", "--expert-residency", "disk"});
+    failures += check(expert_disk.expert_residency == ninfer::ExpertResidency::Disk,
+                      "--expert-residency disk did not reach serving options");
+    const std::string serve_usage = serve_usage_text("ninfer-serve");
+    failures += check(serve_usage.find("--expert-residency") != std::string::npos,
+                      "--expert-residency is missing from the serving usage text");
+    failures += check(serve_usage.find("--expert-host-mib") != std::string::npos,
+                      "--expert-host-mib is missing from the serving usage text");
+
     if (failures == 0) { std::cout << "ok\n"; }
     return failures == 0 ? 0 : 1;
 }

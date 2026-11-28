@@ -258,6 +258,8 @@ ninfer::EngineOptions GenerationService::make_engine_options(const std::vector<i
     engine_options.expert_cache_mib         = options_.expert_cache_mib;
     engine_options.expert_cache_profile     = options_.expert_cache_profile;
     engine_options.expert_mode              = options_.expert_mode;
+    engine_options.expert_residency         = options_.expert_residency;
+    engine_options.expert_host_mib          = options_.expert_host_mib;
     return engine_options;
 }
 

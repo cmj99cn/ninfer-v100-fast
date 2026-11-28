@@ -135,7 +135,8 @@ std::string usage_text(const char* argv0) {
             "       [--reasoning-effort low|medium|xhigh] [--vision]\n"
             "       [--cuda-graph|--no-cuda-graph]\n"
             "       [--prefix-cache] [--host-cache-mib N] [--expert-cache-mib auto|N]\n"
-            "       [--expert-mode resident|layered]\n"
+            "       [--expert-mode resident|layered] [--expert-residency device|host|disk]\n"
+            "       [--expert-host-mib N]\n"
             "\n"
            "Streams answer content to stdout and reasoning plus diagnostics to stderr.\n"
            "Structured message content accepts text, image/image_url, and video/video_url parts;\n"
@@ -179,7 +180,12 @@ std::string usage_text(const char* argv0) {
             "budget is rejected at load.\n"
             "--expert-mode resident|layered selects the expert residency policy (default resident). "
             "layered adds routing-driven slot swaps only when no static profile freezes residency; "
-            "with --expert-cache-profile it is identical to resident.\n";
+            "with --expert-cache-profile it is identical to resident.\n"
+            "--expert-residency device|host|disk selects where the Flash-Next expert code/scale bytes "
+            "come from (default device, the existing artifact-backed miss path). disk keeps them in "
+            "the artifact explicitly; host pre-reads the hottest pairs into a pinned host arena. "
+            "--expert-host-mib N sizes that arena (default 4096); pairs outside it fall back to the "
+            "artifact. All three modes land the same bytes and produce the same tokens.\n";
 }
 
 Options parse_options(int argc, char** argv) {
@@ -281,6 +287,19 @@ Options parse_options(int argc, char** argv) {
             } else {
                 throw std::invalid_argument("--expert-mode must be resident or layered");
             }
+        } else if (arg == "--expert-residency") {
+            const std::string text = value(arg);
+            if (text == "device") {
+                options.expert_residency = ExpertResidency::Device;
+            } else if (text == "host") {
+                options.expert_residency = ExpertResidency::Host;
+            } else if (text == "disk") {
+                options.expert_residency = ExpertResidency::Disk;
+            } else {
+                throw std::invalid_argument("--expert-residency must be device, host or disk");
+            }
+        } else if (arg == "--expert-host-mib") {
+            options.expert_host_mib = parse_u32(value(arg), "expert-host-mib", true);
         } else if (arg == "--stop-token-id") {
             const std::uint32_t token = parse_u32(value(arg), "stop-token-id", true);
             if (token > static_cast<std::uint32_t>(std::numeric_limits<TokenId>::max())) {

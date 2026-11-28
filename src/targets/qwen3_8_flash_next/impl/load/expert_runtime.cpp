@@ -255,11 +255,28 @@ void route_overlap_record(std::uint32_t rank, std::uint32_t layer, std::int32_t 
 ExpertRuntime::ExpertRuntime(const std::filesystem::path& artifact_path, int device,
                              std::uint32_t expert_begin, const ExpertCacheOptions& options,
                              std::uint64_t available_bytes, qwen4_exp::TextResidentStats* stats,
-                             ExpertMode expert_mode)
+                             ExpertMode expert_mode, ExpertResidency residency,
+                             std::uint32_t host_arena_mib)
     : device_(device), expert_begin_(expert_begin), stats_(stats),
       source_(artifact_path, kPairBytes),
       cache_(with_expert_begin(options, expert_begin), kPairBytes, available_bytes, source_) {
     const ScopedDevice scope(device_);
+    if (residency == ExpertResidency::Host) {
+        const std::uint64_t budget_bytes =
+            static_cast<std::uint64_t>(host_arena_mib == 0 ? 4096U : host_arena_mib) * 1024ULL *
+            1024ULL;
+        const std::vector<std::vector<std::uint64_t>>* profile = nullptr;
+        std::vector<std::vector<std::uint64_t>> counts;
+        if (options.profile.has_value()) {
+            counts.reserve(kTextLayers);
+            for (std::uint32_t layer = 0; layer < kTextLayers; ++layer) {
+                const auto row = cache_.profile_counts(layer);
+                counts.emplace_back(row.begin(), row.end());
+            }
+            profile = &counts;
+        }
+        arena_ = std::make_unique<HostExpertArena>(source_, expert_begin, budget_bytes, profile);
+    }
     slab_    = DeviceBuffer(static_cast<std::size_t>(cache_.plan().bytes));
     lookup_  = DeviceBuffer(kLookupEntries * 4);
     divisors_ = DeviceBuffer(static_cast<std::size_t>(cache_.slots()) * 3 * 4);
@@ -362,18 +379,23 @@ ExpertRuntime::~ExpertRuntime() {
     }
 }
 
+void ExpertRuntime::read_pair(std::uint32_t layer, std::uint32_t expert,
+                              std::span<std::byte> destination) {
+    read_expert_pair(source_, arena_.get(), expert_begin_, layer, expert_begin_ + expert,
+                     destination);
+}
+
 void ExpertRuntime::launch_pull(std::uint32_t layer, std::uint32_t expert, std::uint32_t slot) {
     const std::uint32_t stage = stage_cursor_;
     stage_cursor_ = (stage_cursor_ + 1) % kCopyStages;
     CUDA_CHECK(cudaEventSynchronize(stage_ready_[stage]));
     PinnedHostBuffer& staging = *staging_[stage];
-    const std::uint32_t global = expert_begin_ + expert;
-    source_.read(layer, global,
-                 std::span<std::byte>(static_cast<std::byte*>(staging.data()), kPairBytes));
+    read_pair(layer, expert,
+              std::span<std::byte>(static_cast<std::byte*>(staging.data()), kPairBytes));
     CUDA_CHECK(cudaMemcpyAsync(static_cast<std::byte*>(slab_.p) + slot * kPairBytes,
                                staging.data(), kPairBytes, cudaMemcpyHostToDevice, copy_stream_));
     float divisors[3]{};
-    source_.read_divisors(layer, global, divisors);
+    source_.read_divisors(layer, expert_begin_ + expert, divisors);
     CUDA_CHECK(cudaMemcpyAsync(static_cast<float*>(divisors_.p) + static_cast<std::size_t>(slot) * 3,
                                divisors, sizeof(divisors), cudaMemcpyHostToDevice, copy_stream_));
     CUDA_CHECK(cudaEventRecord(stage_ready_[stage], copy_stream_));
@@ -645,15 +667,14 @@ void ExpertRuntime::run_prefetch_jobs(std::vector<PrefetchJob> jobs) {
         prefetch_stage_cursor_    = (prefetch_stage_cursor_ + 1) % kPrefetchStages;
         CUDA_CHECK(cudaEventSynchronize(prefetch_stage_ready_[stage]));
         PinnedHostBuffer& staging = *prefetch_staging_[stage];
-        const std::uint32_t global = expert_begin_ + job.expert;
-        source_.read(job.layer, global,
-                     std::span<std::byte>(static_cast<std::byte*>(staging.data()), kPairBytes));
+        read_pair(job.layer, job.expert,
+                  std::span<std::byte>(static_cast<std::byte*>(staging.data()), kPairBytes));
         CUDA_CHECK(cudaMemcpyAsync(static_cast<std::byte*>(slab_.p) +
                                        static_cast<std::size_t>(job.slot) * kPairBytes,
                                    staging.data(), kPairBytes, cudaMemcpyHostToDevice,
                                    copy_stream_));
         float divisors[3]{};
-        source_.read_divisors(job.layer, global, divisors);
+        source_.read_divisors(job.layer, expert_begin_ + job.expert, divisors);
         CUDA_CHECK(cudaMemcpyAsync(static_cast<float*>(divisors_.p) +
                                        static_cast<std::size_t>(job.slot) * 3,
                                    divisors, sizeof(divisors), cudaMemcpyHostToDevice,

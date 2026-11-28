@@ -104,6 +104,18 @@ enum class ExpertMode : std::uint8_t {
     Layered,
 };
 
+// Where the qwen3.8-flash-next package keeps the expert code/scale bytes that are not resident in
+// the device slot cache. `Device` is the existing behavior: each miss is read from the artifact
+// through HostPairSource and copied H2D. `Disk` makes that artifact-backed read the explicit
+// residency (the bytes stay in the artifact file). `Host` pre-reads a budgeted set of pairs into a
+// pinned host arena at startup and serves pulls from it, falling back to the artifact for pairs
+// the arena does not hold. Every mode lands the same stored bytes, so tokens never change.
+enum class ExpertResidency : std::uint8_t {
+    Device,
+    Host,
+    Disk,
+};
+
 // Content-addressed prefix-cache configuration. The cache stores reusable sequence states along
 // the prompt's block path so any request sharing a prefix can resume from the deepest surviving
 // boundary, independent of which session created it. This is device-only in the current milestone;
@@ -175,6 +187,12 @@ struct EngineOptions {
     // `Layered` enables routing-driven expert swaps only without a static profile; otherwise the
     // profile's frozen zero-miss set is preserved. Default `Resident` is the existing behavior.
     ExpertMode expert_mode = ExpertMode::Resident;
+    // Expert byte source. `Device` (default) preserves the existing artifact-backed miss path;
+    // `Disk` names that path explicitly; `Host` adds a pinned host arena for the hottest pairs.
+    ExpertResidency expert_residency = ExpertResidency::Device;
+    // Pinned host arena budget in MiB, used only by `ExpertResidency::Host`. Zero selects the
+    // built-in 4096 MiB budget. A pair outside the arena falls back to the artifact read.
+    std::uint32_t expert_host_mib = 4096;
     std::size_t media_cache_bytes = kDefaultMediaCacheBytes;
     std::size_t media_live_bytes  = kDefaultMediaLiveBytes;
     // Zero selects a bounded worker count from the detected host concurrency.
