@@ -16,9 +16,18 @@ endfunction()
 # Device/tensor/layout/graph primitives and the model-independent request runtime.
 add_library(ninfer_core STATIC
   core/arena.cu
+  core/cpu_spin_pool.cpp
+  core/cuda_host_handshake.cu
   core/device.cu
+  core/device_wait.cu
   core/dtype.cpp
+  core/expert_delivery.cu
+  core/expert_direct_fallback.cpp
+  core/expert_mirror.cpp
+  core/expert_split.cpp
   core/expert_tier.cpp
+  core/file_read_queue.cpp
+  core/growable_region.cu
   core/host_worker_pool.cpp
   core/gdn_replay_records.cpp
   core/cyclic_kv_cache.cpp
@@ -26,6 +35,7 @@ add_library(ninfer_core STATIC
   core/linear_attention_state.cpp
   core/layout.cpp
   core/tensor.cpp
+  core/vmm.cu
   core/decode_graph.cpp
   runtime/engine/admission_policy.cpp
   runtime/engine/engine_router.cpp
@@ -40,7 +50,7 @@ add_library(ninfer_core STATIC
   runtime/prefix_cache/shared_host_tier.h)
 ninfer_internal_includes(ninfer_core)
 ninfer_cuda_archive(ninfer_core)
-target_link_libraries(ninfer_core PUBLIC CUDA::cudart CUDA::nvtx3 Threads::Threads ninfer_nccl)
+target_link_libraries(ninfer_core PUBLIC CUDA::cudart CUDA::cuda_driver CUDA::nvtx3 Threads::Threads ninfer_nccl)
 
 # Generic .ninfer framing, binding, and direct final materialization.
 add_library(ninfer_artifact STATIC

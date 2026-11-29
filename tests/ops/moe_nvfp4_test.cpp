@@ -931,7 +931,7 @@ int run_probe_case(const char* label, const std::vector<std::int32_t>& ids,
         const_cast<std::int32_t*>(probe_device + 2),
         const_cast<std::int32_t*>(probe_device + 1),
         const_cast<std::int32_t*>(probe_device),
-        expert_begin, expert_end};
+        nullptr, 0, expert_begin, expert_end};
     run(probe);
 
     int failures = 0;

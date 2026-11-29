@@ -181,6 +181,14 @@ set_tests_properties(ninfer_flash_next_sharded_bindings_artifact_test PROPERTIES
 add_test(NAME ninfer_flash_next_sharded_bindings_views_test
   COMMAND ninfer_flash_next_sharded_bindings_test views)
 set_tests_properties(ninfer_flash_next_sharded_bindings_views_test PROPERTIES SKIP_RETURN_CODE 77)
+# Host-only framework oracle for the upstream ExpertDelivery port: spin-pool dispatch/barrier,
+# ExpertSplit's fitted share and ExpertDelivery's blob/alias admission checks. No device, artifact
+# or family integration is needed.
+ninfer_add_test(ninfer_expert_delivery_framework_test
+  SOURCES test_expert_delivery_framework.cpp
+  LIBRARIES ninfer_core)
+target_link_libraries(ninfer_expert_delivery_framework_test PRIVATE CUDA::cuda_driver)
+
 # Upstream ExpertTier policy oracle plus this fork's artifact byte oracle.
 ninfer_add_test(ninfer_expert_tier_test
   SOURCES test_expert_tier.cpp
