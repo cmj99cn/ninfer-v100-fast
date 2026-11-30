@@ -76,6 +76,12 @@ struct ServeOptions {
     // --expert-host-mib (MiB). All modes land the same expert bytes.
     ExpertResidency expert_residency = ExpertResidency::Device;
     std::uint32_t expert_host_mib = 4096;
+    // --expert-dma-share F|auto (0 = all GPU, -1 = auto) and --expert-cpu-threads N.
+    double expert_dma_share = 0.0;
+    std::uint32_t expert_cpu_threads = 0;
+    // --expert-prewarm 0|1|auto and --prewarm-reserve-gib N: background page-cache warming.
+    ExpertPrewarm expert_prewarm = ExpertPrewarm::Auto;
+    std::uint32_t prewarm_reserve_gib = 12;
     bool enable_thinking =
         true; // default thinking mode for the generation prompt (--no-thinking opts out)
     bool preserve_thinking = false;

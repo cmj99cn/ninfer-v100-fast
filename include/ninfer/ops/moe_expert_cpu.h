@@ -18,8 +18,8 @@ struct CpuExpertCancelled final : std::runtime_error {
     CpuExpertCancelled() : std::runtime_error("CPU expert execution cancelled") {}
 };
 
-// Execution resource, selected once by the caller. Only Scalar is implemented by this fork;
-// the vector backends are reserved for the later AVX stage and report unavailable.
+// Execution resource, selected once by the caller. Automatic picks the fastest backend the host
+// supports; explicit requests for an unavailable backend throw std::invalid_argument.
 enum class CpuExpertBackend { Automatic, Scalar, Avx2, Avx512Vnni };
 [[nodiscard]] bool cpu_expert_backend_available(CpuExpertBackend backend) noexcept;
 [[nodiscard]] const char* cpu_expert_backend_name(CpuExpertBackend backend) noexcept;

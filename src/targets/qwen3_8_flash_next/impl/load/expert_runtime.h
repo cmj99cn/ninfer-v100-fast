@@ -1,13 +1,19 @@
 #pragma once
 
 #include "core/arena.h"
+#include "core/cpu_spin_pool.h"
+#include "core/expert_delivery.h"
 #include "core/expert_tier.h"
 #include "core/host_worker_pool.h"
 #include "core/tensor.h"
+#include "ninfer/ops/moe_expert_cpu.h"
 #include "ninfer/ops/moe_nvfp4.h"
 #include <ninfer/types.h>
 #include "targets/qwen3_8_flash_next/impl/load/expert_cache.h"
 #include "targets/qwen3_8_flash_next/impl/load/expert_host_arena.h"
+#include "targets/qwen3_8_flash_next/impl/load/host_expert_pool.h"
+#include "targets/qwen3_8_flash_next/impl/load/nvfp4_expert_cpu_products.h"
+#include "targets/qwen3_8_flash_next/impl/load/page_cache_prewarm.h"
 #include <ninfer/targets/qwen4_exp/model_view.h>
 
 #include <cuda_runtime.h>
@@ -29,9 +35,11 @@ class ExpertRuntime {
 public:
     ExpertRuntime(const std::filesystem::path& artifact_path, int device,
                   std::uint32_t expert_begin, const ExpertCacheOptions& options,
-                   std::uint64_t available_bytes, qwen4_exp::TextResidentStats* stats,
-                   ExpertMode expert_mode, ExpertResidency residency,
-                   std::uint32_t host_arena_mib);
+                    std::uint64_t available_bytes, qwen4_exp::TextResidentStats* stats,
+                    ExpertMode expert_mode, ExpertResidency residency,
+                     std::uint32_t host_arena_mib, double expert_dma_share,
+                     std::uint32_t expert_cpu_threads, ExpertPrewarm expert_prewarm,
+                     std::uint32_t prewarm_reserve_gib);
 
     ExpertRuntime(const ExpertRuntime&)            = delete;
     ExpertRuntime& operator=(const ExpertRuntime&) = delete;
@@ -66,8 +74,9 @@ public:
     }
     [[nodiscard]] std::uint64_t host_bytes() const noexcept {
         return static_cast<std::uint64_t>(kCopyStages + kPrefetchStages) * kPairBytes +
-               lookup_host_->size() + route_history_host_->size() + kProbeBytes +
-               (arena_ != nullptr ? arena_->bytes() : 0);
+                lookup_host_->size() + route_history_host_->size() + kProbeBytes +
+                (arena_ != nullptr ? arena_->bytes() : 0) +
+                (delivery_pool_ != nullptr ? delivery_pool_->bytes() : 0);
     }
     [[nodiscard]] std::uint64_t tier_rounds() const noexcept { return tier_rounds_; }
     [[nodiscard]] std::uint64_t tier_swaps() const noexcept { return tier_swaps_; }
@@ -101,6 +110,7 @@ private:
 
     void launch_pull(std::uint32_t layer, std::uint32_t expert, std::uint32_t slot);
     void read_pair(std::uint32_t layer, std::uint32_t expert, std::span<std::byte> destination);
+    void read_divisors(std::uint32_t layer, std::uint32_t expert, float (&out)[3]) const;
     void refresh_lookup();
     void build_lookup();
     void record_route(std::uint32_t layer, const ops::MoeNvfp4RouteView& route,
@@ -119,11 +129,31 @@ private:
         std::uint32_t layer,
         const std::vector<std::pair<std::uint32_t, std::int32_t>>& needed);
     void apply_tier_swaps(cudaStream_t stream);
+    bool routed_delivery(std::uint32_t layer, const Tensor& x,
+                         const ops::MoeNvfp4RouteView& route, Tensor& destination,
+                         cudaStream_t stream);
+
+    // F3: three-way decode delivery (GPU bank + copy engine + CPU products). Constructed only when
+    // --expert-dma-share is nonzero; otherwise the legacy all-GPU path is byte-for-byte unchanged.
+    std::unique_ptr<HostExpertPool> delivery_pool_;
+    std::unique_ptr<ExpertDelivery> delivery_;
+    std::unique_ptr<Nvfp4ExpertCpuProducts> delivery_products_;
+    DeviceBuffer delivery_ids_;            // kTopK local ids, device
+    DeviceBuffer delivery_ptrs_;           // kExperts expert-byte pointers, global-id indexed
+    DeviceBuffer delivery_expert_divisors_;// kExperts * 3 divisors, global-id indexed
+    DeviceBuffer delivery_cpu_slot_;       // kExperts pair slots, -1 for GPU experts
+    DeviceBuffer delivery_rank_divisors_;  // kTextLayers * kRankExperts * 3 divisors, device
+    double delivery_share_       = 0.0;
+    bool delivery_enabled_       = false;
+    bool delivery_force_miss_    = false;
 
     int device_                              = 0;
     std::uint32_t expert_begin_              = 0;
     qwen4_exp::TextResidentStats* stats_     = nullptr;
     HostPairSource source_;
+    // Startup page-cache warming of the artifact's expert pairs. Independent of the host pool and
+    // the H2D read source; the worker is joined in the destructor before `source_` is destroyed.
+    std::unique_ptr<PageCachePrewarmer> prewarmer_;
     ExpertCache cache_;
     // Non-null only in ExpertResidency::Host. Every pair pull reads from it when the pair is
     // present and falls back to `source_` otherwise; the bytes are identical either way.

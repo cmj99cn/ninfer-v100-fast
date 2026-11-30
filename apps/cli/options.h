@@ -47,11 +47,19 @@ struct Options {
     std::uint32_t host_cache_mib = 0;
     // Per-rank expert residency cache for the qwen3.8-flash-next package (MiB). 0 = auto.
     std::uint32_t expert_cache_mib = 0;
+    // --expert-cache-profile: static residency seed, also selects hot-to-cold prewarm under auto.
+    std::filesystem::path expert_cache_profile;
     // --expert-mode resident|layered; layered degrades to resident with a static profile.
     ExpertMode expert_mode = ExpertMode::Resident;
     // --expert-residency device|host|disk and the host mode's pinned arena budget.
     ExpertResidency expert_residency = ExpertResidency::Device;
     std::uint32_t expert_host_mib = 4096;
+    // --expert-dma-share F|auto (0 = all GPU, -1 = auto) and --expert-cpu-threads N.
+    double expert_dma_share = 0.0;
+    std::uint32_t expert_cpu_threads = 0;
+    // --expert-prewarm 0|1|auto and --prewarm-reserve-gib N.
+    ExpertPrewarm expert_prewarm = ExpertPrewarm::Auto;
+    std::uint32_t prewarm_reserve_gib = 12;
 
     bool raw_output      = false;
     bool print_token_ids = false;

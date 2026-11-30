@@ -222,20 +222,31 @@ int compare(const std::string& name, const ExpertFixture& fixture,
     const int tokens = static_cast<int>(x.size() / kHidden);
     const auto weights = fixture.weights();
     std::atomic<bool> cancelled{false};
-    moe_expert_cpu(x, weights, workspace, output, CpuExpertBackend::Scalar, &cancelled);
-
     std::vector<double> reference;
     oracle_expert(fixture, x, tokens, reference);
-    std::vector<double> actual(output.begin(), output.end());
-    const auto stats = ninfer::test::compute_reduction_stats(actual.data(), reference.data(),
-                                                             static_cast<std::int64_t>(output.size()));
-    g_worst_relative_l2 = std::max(g_worst_relative_l2, stats.relative_l2);
-    if (ninfer::test::reduction_passes(stats, static_cast<std::int64_t>(output.size()), kCriterion)) {
-        return 0;
+
+    int failures = 0;
+    std::vector<CpuExpertBackend> backends{CpuExpertBackend::Scalar, CpuExpertBackend::Automatic};
+    if (cpu_expert_backend_available(CpuExpertBackend::Avx2)) {
+        backends.push_back(CpuExpertBackend::Avx2);
     }
-    std::cerr << name << ": relative L2 " << stats.relative_l2 << ", max abs "
-              << stats.maximum_absolute_error << " at " << stats.maximum_error_index << '\n';
-    return 1;
+    for (const CpuExpertBackend backend : backends) {
+        std::fill(output.begin(), output.end(), 0.0F);
+        moe_expert_cpu(x, weights, workspace, output, backend, &cancelled);
+        const std::vector<double> actual(output.begin(), output.end());
+        const auto stats = ninfer::test::compute_reduction_stats(
+            actual.data(), reference.data(), static_cast<std::int64_t>(output.size()));
+        g_worst_relative_l2 = std::max(g_worst_relative_l2, stats.relative_l2);
+        if (!ninfer::test::reduction_passes(stats, static_cast<std::int64_t>(output.size()),
+                                            kCriterion)) {
+            std::cerr << name << " backend "
+                      << cpu_expert_backend_name(backend) << ": relative L2 "
+                      << stats.relative_l2 << ", max abs " << stats.maximum_absolute_error
+                      << " at " << stats.maximum_error_index << '\n';
+            ++failures;
+        }
+    }
+    return failures;
 }
 
 template <class F>
@@ -273,9 +284,8 @@ int check_contract() {
 
     if (!cpu_expert_backend_available(CpuExpertBackend::Automatic) ||
         !cpu_expert_backend_available(CpuExpertBackend::Scalar) ||
-        cpu_expert_backend_available(CpuExpertBackend::Avx2) ||
         cpu_expert_backend_available(CpuExpertBackend::Avx512Vnni)) {
-        std::cerr << "backend availability is not scalar-only\n";
+        std::cerr << "backend availability is inconsistent\n";
         ++failures;
     }
     if (std::strcmp(cpu_expert_backend_name(CpuExpertBackend::Automatic), "scalar") != 0 ||
@@ -307,7 +317,7 @@ int check_contract() {
         moe_expert_cpu(two, weights, workspace, two_y);
     });
     failures += expect_throw("unavailable backend", [&] {
-        moe_expert_cpu(x, weights, workspace, y, CpuExpertBackend::Avx2);
+        moe_expert_cpu(x, weights, workspace, y, CpuExpertBackend::Avx512Vnni);
     });
     failures += expect_cancelled("cancelled flag", [&] {
         std::atomic<bool> cancelled{true};
@@ -369,10 +379,18 @@ int main() {
     std::vector<float> first(3U * kHidden), second(3U * kHidden);
     const auto repeat_weights = repeat_fixture.weights();
     moe_expert_cpu(repeat_x, repeat_weights, repeat_workspace, first, CpuExpertBackend::Automatic);
-    moe_expert_cpu(repeat_x, repeat_weights, repeat_workspace, second, CpuExpertBackend::Scalar);
+    moe_expert_cpu(repeat_x, repeat_weights, repeat_workspace, second, CpuExpertBackend::Automatic);
     if (std::memcmp(first.data(), second.data(), first.size() * sizeof(float)) != 0) {
         std::cerr << "repeatability: Fixed operands produce different bytes\n";
         ++failures;
+    }
+    if (cpu_expert_backend_available(CpuExpertBackend::Avx2)) {
+        moe_expert_cpu(repeat_x, repeat_weights, repeat_workspace, second,
+                       CpuExpertBackend::Avx2);
+        if (std::memcmp(first.data(), second.data(), first.size() * sizeof(float)) != 0) {
+            std::cerr << "repeatability: Automatic is not the selected Avx2 backend\n";
+            ++failures;
+        }
     }
 
     failures += check_contract();

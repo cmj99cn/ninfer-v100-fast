@@ -62,8 +62,13 @@ class CpuSpinPool;
 
 // A family's CPU products of the routed experts a narrow call leaves to the CPU: computed from the
 // experts' stored bytes in host memory for the call's inputs that begin() copied to the host, into
-// the products the family's second stage adds after await(). They reproduce the GPU's products bit
-// for bit, so how a call splits its misses never changes a result.
+// the products the family's second stage adds after await(). A product is checked against the
+// family's independent FP64 oracle, not against the GPU kernel: the GPU's fused NVFP4 reduction and
+// the CPU Op's FP32 reduction are different implementation profiles and are not bit-identical.
+// Observed deviations range from ~1e-6 relative L2 on real artifact pairs to ~1.4 on a synthetic
+// bank; no cross-route bit-identity is claimed. The family merges both paths into one FP32
+// accumulator before its single output store, so a call's split changes only that reduction
+// profile, never the routed expert set; the accepted criterion is greedy-token consistency.
 class ExpertCpuProducts {
 public:
     virtual ~ExpertCpuProducts() = default;
@@ -260,8 +265,21 @@ public:
     [[nodiscard]] Call begin(std::size_t layer, const std::int32_t* ids, std::uint32_t pairs,
                              cudaStream_t stream, std::span<const Input> inputs = {});
     void await(cudaStream_t stream);
+    // Binds the compute stream a family's Program passes to begin/await. Constructed with a null
+    // stream before a Program exists; must be set before the first call.
+    void set_stream(cudaStream_t stream) noexcept;
     // Projection-major [aliases][experts], including aliases into the same blob.
     [[nodiscard]] const void* const* tables(std::size_t layer) const;
+    // The persistent cache slot bank that backs `tables(layer)[expert]` for a narrow call: one
+    // expert's blob 0 sits at `payload + slot * slot_bytes`. A family's slot-bank GPU kernel can
+    // derive every resident slot from `tables(layer)` by this base and stride. Empty when the
+    // cache is unallocated or released.
+    struct BankView {
+        const std::uint8_t* payload    = nullptr;
+        std::uint64_t slot_bytes       = 0;
+        std::int32_t slot_count        = 0;
+    };
+    [[nodiscard]] BankView bank_view(std::size_t layer) const noexcept;
     // Whether every entry of alias `alias` in tables(layer) is a multiple of `bytes` (a power of
     // two up to 256). Cache slots, lent slots and layer banks start at 256-byte boundaries, so the
     // alias's offset and the bank stride of its blob decide.

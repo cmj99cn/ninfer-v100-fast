@@ -116,6 +116,15 @@ enum class ExpertResidency : std::uint8_t {
     Disk,
 };
 
+// Background page-cache prewarm of this rank's expert pairs. `Auto` enables it when a static
+// `--expert-cache-profile` is present (the hot-to-cold order is then known); `On` enables it with
+// natural layer/expert order; `Off` disables it. The byte source is unchanged in every case.
+enum class ExpertPrewarm : std::uint8_t {
+    Off,
+    On,
+    Auto,
+};
+
 // Content-addressed prefix-cache configuration. The cache stores reusable sequence states along
 // the prompt's block path so any request sharing a prefix can resume from the deepest surviving
 // boundary, independent of which session created it. This is device-only in the current milestone;
@@ -193,6 +202,16 @@ struct EngineOptions {
     // Pinned host arena budget in MiB, used only by `ExpertResidency::Host`. Zero selects the
     // built-in 4096 MiB budget. A pair outside the arena falls back to the artifact read.
     std::uint32_t expert_host_mib = 4096;
+    // CPU share of a narrow call's missing Flash-Next experts. 0 (default) copies every miss to
+    // the GPU; a value in (0, 1] routes that share to the family's NVFP4 CPU products; -1 selects
+    // the fitted (auto) share. `expert_cpu_threads` bounds the host pool, 0 = pool_cpu_count().
+    double expert_dma_share = 0.0;
+    std::uint32_t expert_cpu_threads = 0;
+    // Background page-cache prewarm of the expert artifact, budgeted from MemAvailable minus this
+    // reserve. `Auto` follows the presence of `expert_cache_profile` (hot-to-cold order); `On`
+    // forces it, `Off` disables it. The reserve also covers the device arena, KV, and other tenants.
+    ExpertPrewarm expert_prewarm = ExpertPrewarm::Auto;
+    std::uint32_t prewarm_reserve_gib = 12;
     std::size_t media_cache_bytes = kDefaultMediaCacheBytes;
     std::size_t media_live_bytes  = kDefaultMediaLiveBytes;
     // Zero selects a bounded worker count from the detected host concurrency.
@@ -645,6 +664,11 @@ struct MemorySummary {
     std::uint64_t expert_cache_hits = 0;
     std::uint64_t expert_cache_misses = 0;
     std::uint64_t expert_cache_miss_bytes = 0;
+    // Experts and pairs a three-way decode call left to the host pool, and its cumulative compute
+    // time in microseconds (0 when --expert-dma-share is 0 and the call never enters the CPU path).
+    std::uint64_t expert_cpu_experts = 0;
+    std::uint64_t expert_cpu_pairs = 0;
+    double expert_cpu_microseconds = 0;
     // Routing-driven expert-tier rounds and slot swaps executed on this device (0 in resident mode
     // and whenever a static profile freezes the residency).
     std::uint64_t expert_tier_rounds = 0;

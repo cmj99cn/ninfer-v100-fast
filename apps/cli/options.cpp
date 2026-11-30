@@ -80,6 +80,19 @@ float parse_float(const char* text, std::string_view label, float minimum, float
     return static_cast<float>(value);
 }
 
+double parse_dma_share(const char* text) {
+    if (text != nullptr && std::string_view(text) == "auto") { return -1.0; }
+    const double value = parse_float(text, "expert-dma-share", 0.0F, 1.0F);
+    return value;
+}
+
+// Strata-style naming: the PCIe fraction is the share of a call's misses moved to the GPU, so the
+// complementary share is computed on the CPU. `auto` selects ExpertSplit's fitted split.
+double parse_pcie_frac(const char* text) {
+    if (text != nullptr && std::string_view(text) == "auto") { return -1.0; }
+    return 1.0 - parse_float(text, "pcie-frac", 0.0F, 1.0F);
+}
+
 RopeMode parse_rope_mode(std::string_view text) {
     if (text == "native") { return RopeMode::Native; }
     if (text == "yarn") { return RopeMode::Yarn; }
@@ -136,7 +149,8 @@ std::string usage_text(const char* argv0) {
             "       [--cuda-graph|--no-cuda-graph]\n"
             "       [--prefix-cache] [--host-cache-mib N] [--expert-cache-mib auto|N]\n"
             "       [--expert-mode resident|layered] [--expert-residency device|host|disk]\n"
-            "       [--expert-host-mib N]\n"
+             "       [--expert-host-mib N] [--expert-dma-share F|auto] [--expert-cpu-threads N]\n"
+             "       [--pcie-frac F|auto] [--pool-workers N]\n"
             "\n"
            "Streams answer content to stdout and reasoning plus diagnostics to stderr.\n"
            "Structured message content accepts text, image/image_url, and video/video_url parts;\n"
@@ -185,7 +199,19 @@ std::string usage_text(const char* argv0) {
             "come from (default device, the existing artifact-backed miss path). disk keeps them in "
             "the artifact explicitly; host pre-reads the hottest pairs into a pinned host arena. "
             "--expert-host-mib N sizes that arena (default 4096); pairs outside it fall back to the "
-            "artifact. All three modes land the same bytes and produce the same tokens.\n";
+            "artifact. All three modes land the same bytes and produce the same tokens.\n"
+            "--expert-dma-share F|auto sets the CPU share of a narrow call's missing experts\n"
+            "(default 0: copy every miss to the GPU; auto fits the share to the machine). "
+             "--expert-cpu-threads N bounds that host pool (0: automatic).\n"
+             "--pcie-frac F|auto is the complementary view of --expert-dma-share: F of the misses\n"
+             "cross PCIe to the GPU and 1-F are computed by the host pool; auto fits the split. "
+              "--pool-workers N is --expert-cpu-threads under the Strata name.\n"
+              "--expert-prewarm 0|1|auto controls a background thread that reads expert pairs "
+              "through the artifact mmap so the OS page cache holds them; auto enables it when "
+              "--expert-cache-profile is set (hot to cold), 1 enables it in natural order. "
+              "--prewarm-reserve-gib N (default 12) is held back from MemAvailable, so only "
+              "MemAvailable minus that reserve is warmed; the host pool remains an explicit "
+              "fallback. No bytes or tokens change.\n";
 }
 
 Options parse_options(int argc, char** argv) {
@@ -278,6 +304,8 @@ Options parse_options(int argc, char** argv) {
             options.expert_cache_mib = std::string_view(text) == "auto"
                 ? 0
                 : parse_u32(text, "expert-cache-mib", true);
+        } else if (arg == "--expert-cache-profile") {
+            options.expert_cache_profile = value(arg);
         } else if (arg == "--expert-mode") {
             const std::string text = value(arg);
             if (text == "resident") {
@@ -300,6 +328,27 @@ Options parse_options(int argc, char** argv) {
             }
         } else if (arg == "--expert-host-mib") {
             options.expert_host_mib = parse_u32(value(arg), "expert-host-mib", true);
+        } else if (arg == "--expert-dma-share") {
+            options.expert_dma_share = parse_dma_share(value(arg));
+        } else if (arg == "--expert-cpu-threads") {
+            options.expert_cpu_threads = parse_u32(value(arg), "expert-cpu-threads", true);
+        } else if (arg == "--pcie-frac") {
+            options.expert_dma_share = parse_pcie_frac(value(arg));
+        } else if (arg == "--pool-workers") {
+            options.expert_cpu_threads = parse_u32(value(arg), "pool-workers", true);
+        } else if (arg == "--expert-prewarm") {
+            const std::string text = value(arg);
+            if (text == "0" || text == "off") {
+                options.expert_prewarm = ExpertPrewarm::Off;
+            } else if (text == "1" || text == "on") {
+                options.expert_prewarm = ExpertPrewarm::On;
+            } else if (text == "auto") {
+                options.expert_prewarm = ExpertPrewarm::Auto;
+            } else {
+                throw std::invalid_argument("--expert-prewarm must be 0, 1 or auto");
+            }
+        } else if (arg == "--prewarm-reserve-gib") {
+            options.prewarm_reserve_gib = parse_u32(value(arg), "prewarm-reserve-gib", true);
         } else if (arg == "--stop-token-id") {
             const std::uint32_t token = parse_u32(value(arg), "stop-token-id", true);
             if (token > static_cast<std::uint32_t>(std::numeric_limits<TokenId>::max())) {

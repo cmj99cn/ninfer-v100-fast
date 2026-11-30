@@ -260,6 +260,10 @@ ninfer::EngineOptions GenerationService::make_engine_options(const std::vector<i
     engine_options.expert_mode              = options_.expert_mode;
     engine_options.expert_residency         = options_.expert_residency;
     engine_options.expert_host_mib          = options_.expert_host_mib;
+    engine_options.expert_dma_share         = options_.expert_dma_share;
+    engine_options.expert_cpu_threads       = options_.expert_cpu_threads;
+    engine_options.expert_prewarm           = options_.expert_prewarm;
+    engine_options.prewarm_reserve_gib      = options_.prewarm_reserve_gib;
     return engine_options;
 }
 

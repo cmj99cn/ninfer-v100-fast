@@ -1,6 +1,7 @@
 #include "targets/qwen3_8_flash_next/impl/load/expert_runtime.h"
 
 #include "core/device.h"
+#include "core/expert_delivery_context.h"
 #include "ops/moe_nvfp4/moe_nvfp4_launch.h"
 
 #include <algorithm>
@@ -8,8 +9,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <mutex>
+#include <tuple>
 #include <span>
 #include <stdexcept>
 #include <utility>
@@ -76,6 +79,17 @@ bool grouped_routed_enabled() {
     static const bool enabled = [] {
         const char* value = std::getenv("NINFER_DFLASH2_GROUPED_ROUTED");
         return value != nullptr && value[0] == '1' && value[1] == '\0';
+    }();
+    return enabled;
+}
+
+// A/B gate for the H2D pull source. Default reads the host pool; "file" forces the legacy artifact
+// read so the same engine configuration can time both paths. It never changes which bytes are fed
+// to the kernels, only where read_pair copies them from.
+bool read_pair_pool_enabled() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("NINFER_EXPERT_READ_PAIR_SOURCE");
+        return value == nullptr || std::strcmp(value, "file") != 0;
     }();
     return enabled;
 }
@@ -256,7 +270,9 @@ ExpertRuntime::ExpertRuntime(const std::filesystem::path& artifact_path, int dev
                              std::uint32_t expert_begin, const ExpertCacheOptions& options,
                              std::uint64_t available_bytes, qwen4_exp::TextResidentStats* stats,
                              ExpertMode expert_mode, ExpertResidency residency,
-                             std::uint32_t host_arena_mib)
+                              std::uint32_t host_arena_mib, double expert_dma_share,
+                              std::uint32_t expert_cpu_threads, ExpertPrewarm expert_prewarm,
+                              std::uint32_t prewarm_reserve_gib)
     : device_(device), expert_begin_(expert_begin), stats_(stats),
       source_(artifact_path, kPairBytes),
       cache_(with_expert_begin(options, expert_begin), kPairBytes, available_bytes, source_) {
@@ -277,6 +293,35 @@ ExpertRuntime::ExpertRuntime(const std::filesystem::path& artifact_path, int dev
         }
         arena_ = std::make_unique<HostExpertArena>(source_, expert_begin, budget_bytes, profile);
     }
+
+    // Startup page-cache warming. Auto follows the presence of a static profile, which is also the
+    // source of the hot-to-cold order; On warms in natural layer/expert order. The worker reads
+    // through `source_` into its own scratch buffer, so no device memory, host pool, or byte value
+    // is touched, and the first request is not blocked by the background load.
+    const bool prewarm_enabled =
+        expert_prewarm == ExpertPrewarm::On ||
+        (expert_prewarm == ExpertPrewarm::Auto && options.profile.has_value());
+    if (prewarm_enabled) {
+        const std::uint64_t reserve = static_cast<std::uint64_t>(prewarm_reserve_gib) *
+                                      (1ULL << 30);
+        PrewarmPlan plan = make_prewarm_plan(reserve, kRankPairs, kPairBytes);
+        const bool use_profile = options.profile.has_value();
+        std::vector<std::uint64_t> counts(static_cast<std::size_t>(kRankPairs), 0);
+        if (use_profile) {
+            for (std::uint32_t layer = 0; layer < kTextLayers; ++layer) {
+                const auto row = cache_.profile_counts(layer);
+                for (std::uint32_t expert = 0; expert < kRankExperts; ++expert) {
+                    counts[static_cast<std::size_t>(layer) * kRankExperts + expert] = row[expert];
+                }
+            }
+        }
+        if (plan.prewarm_pairs != 0) {
+            prewarmer_ = std::make_unique<PageCachePrewarmer>(
+                source_, expert_begin_, plan,
+                build_prewarm_order(counts, kRankExperts, use_profile));
+        }
+    }
+
     slab_    = DeviceBuffer(static_cast<std::size_t>(cache_.plan().bytes));
     lookup_  = DeviceBuffer(kLookupEntries * 4);
     divisors_ = DeviceBuffer(static_cast<std::size_t>(cache_.slots()) * 3 * 4);
@@ -351,6 +396,106 @@ ExpertRuntime::ExpertRuntime(const std::filesystem::path& artifact_path, int dev
         tier_swaps_enabled_ = !options.profile.has_value();
         sync_tier_states();
     }
+
+    // F3: optional three-way decode delivery. `share == 0` leaves the legacy path above unchanged.
+    // The negative (`auto`) share binds ExpertSplit's fitted share; (0, 1] is a fixed CPU share.
+    delivery_share_ = expert_dma_share;
+    delivery_force_miss_ = [] {
+        const char* value = std::getenv("NINFER_EXPERT_DELIVERY_FORCE_MISS");
+        return value != nullptr && value[0] == '1' && value[1] == '\0';
+    }();
+    if (expert_dma_share != 0.0) {
+        if (!(expert_dma_share < 0.0 || (expert_dma_share > 0.0 && expert_dma_share <= 1.0))) {
+            throw std::invalid_argument("expert dma share must be 0, -1 (auto), or in (0, 1]");
+        }
+        delivery_pool_ = std::make_unique<HostExpertPool>(source_, expert_begin_);
+        // A static profile is a first load: finish it synchronously before the first request.
+        // Otherwise the background readers keep going until routed_delivery's first use. The
+        // delivery layer binds the pinned region itself (not data(), which gates on ready()) so
+        // the asynchronous load is not turned into a synchronous one at construction.
+        if (options.profile.has_value()) { delivery_pool_->wait_ready(); }
+        if (!delivery_pool_->available() ||
+            (options.profile.has_value() && !delivery_pool_->ready())) {
+            std::fprintf(stderr,
+                         "[expert-delivery] host pool could not be staged on device %d; "
+                         "keeping the all-GPU path for this rank\n",
+                         device_);
+            delivery_pool_.reset();
+        } else {
+            delivery_products_ = std::make_unique<Nvfp4ExpertCpuProducts>(
+                read_expert_divisors(source_, expert_begin_), ops::CpuExpertBackend::Automatic,
+                expert_begin_);
+            delivery_products_->set_single_input(true);
+            ExpertDeliveryOptions delivery_options;
+            delivery_options.pair_capacity   = static_cast<std::uint32_t>(kTopK);
+            delivery_options.top_k           = static_cast<std::uint32_t>(kTopK);
+            delivery_options.banks           = 1;
+            delivery_options.lend_banks      = false;
+            delivery_options.keep_free_bytes = 512ULL << 20;
+            // Match the family's profile-backed residency so a primed call has no misses: a smaller
+            // bank would leave profile experts missing and change the produced tokens.
+            delivery_options.cache_bytes =
+                std::min<std::uint64_t>(available_bytes / 2, 4ULL << 30);
+            Nvfp4CpuDeliveryConfig config{expert_dma_share, expert_cpu_threads};
+            config.apply(delivery_options, *delivery_products_,
+                         static_cast<std::uint32_t>(kTopK));
+            std::vector<ExpertDeliveryLayer> layers;
+            layers.reserve(kTextLayers);
+            for (std::uint32_t layer = 0; layer < kTextLayers; ++layer) {
+                ExpertDeliveryLayer spec;
+                spec.experts.reserve(kRankExperts);
+                for (std::uint32_t e = 0; e < kRankExperts; ++e) {
+                    ExpertBlob blob;
+                    const std::uint64_t index =
+                        static_cast<std::uint64_t>(layer) * kRankExperts + e;
+                    blob.pinned = delivery_pool_->region() + index * kPairBytes;
+                    blob.pinned_region = reinterpret_cast<std::uintptr_t>(delivery_pool_->region());
+                    blob.bytes         = kPairBytes;
+                    spec.experts.push_back({blob});
+                }
+                spec.aliases = {{0, 0}};
+                layers.emplace_back(std::move(spec));
+            }
+            RankContext rank{};
+            rank.index  = static_cast<std::size_t>(device_);
+            rank.device = device_;
+            delivery_ = std::make_unique<ExpertDelivery>(
+                rank, std::vector<std::filesystem::path>{}, std::move(layers), delivery_options);
+            if (options.profile.has_value()) {
+                std::vector<std::vector<std::uint64_t>> profile;
+                profile.reserve(kTextLayers);
+                for (std::uint32_t layer = 0; layer < kTextLayers; ++layer) {
+                    const auto row = cache_.profile_counts(layer);
+                    profile.emplace_back(row.begin(), row.end());
+                }
+                std::vector<std::tuple<std::uint64_t, std::uint32_t, std::uint32_t>> hot;
+                for (std::uint32_t layer = 0; layer < kTextLayers; ++layer) {
+                    for (std::uint32_t expert = 0; expert < kRankExperts; ++expert) {
+                        if (profile[layer][expert] != 0) {
+                            hot.emplace_back(profile[layer][expert], layer, expert);
+                        }
+                    }
+                }
+                std::sort(hot.begin(), hot.end(), std::greater<>{});
+                if (hot.size() > 512) { hot.resize(512); }
+                for (const auto& [count, layer, expert] : hot) {
+                    delivery_pool_->ensure(layer, expert, source_);
+                }
+                delivery_->prime(&profile);
+            }
+            delivery_ids_       = DeviceBuffer(static_cast<std::size_t>(kTopK) * sizeof(std::int32_t));
+            delivery_ptrs_      = DeviceBuffer(static_cast<std::size_t>(kExperts) * sizeof(const std::uint8_t*));
+            delivery_expert_divisors_ =
+                DeviceBuffer(static_cast<std::size_t>(kExperts) * 3 * sizeof(float));
+            delivery_cpu_slot_  = DeviceBuffer(static_cast<std::size_t>(kExperts) * sizeof(std::int32_t));
+            delivery_rank_divisors_ = DeviceBuffer(static_cast<std::size_t>(kTextLayers) *
+                                                    static_cast<std::size_t>(kRankExperts) * 3 *
+                                                    sizeof(float));
+            delivery_rank_divisors_.copy_from_host(delivery_products_->divisors().data(),
+                                                    delivery_rank_divisors_.bytes);
+            delivery_enabled_ = true;
+        }
+    }
     if (stats_ != nullptr) {
         stats_->expert_cache_bytes = cache_bytes();
         stats_->expert_scratch_bytes = scratch_bytes();
@@ -361,6 +506,7 @@ ExpertRuntime::ExpertRuntime(const std::filesystem::path& artifact_path, int dev
 
 ExpertRuntime::~ExpertRuntime() {
     const ScopedDevice scope(device_);
+    if (prewarmer_ != nullptr) { prewarmer_->wait(); }
     if (prefetch_future_.valid()) { prefetch_future_.get(); }
     prefetch_workers_.reset();
     if (probe_host_ != nullptr) { (void)cudaFreeHost(probe_host_); }
@@ -381,8 +527,27 @@ ExpertRuntime::~ExpertRuntime() {
 
 void ExpertRuntime::read_pair(std::uint32_t layer, std::uint32_t expert,
                               std::span<std::byte> destination) {
+    if (read_pair_pool_enabled() && delivery_pool_ != nullptr && delivery_pool_->available() &&
+        delivery_pool_->ensure(layer, expert, source_)) {
+        if (const std::byte* data = delivery_pool_->data(layer, expert); data != nullptr) {
+            std::memcpy(destination.data(), data, static_cast<std::size_t>(kPairBytes));
+            return;
+        }
+    }
     read_expert_pair(source_, arena_.get(), expert_begin_, layer, expert_begin_ + expert,
                      destination);
+}
+
+void ExpertRuntime::read_divisors(std::uint32_t layer, std::uint32_t expert,
+                                  float (&out)[3]) const {
+    if (read_pair_pool_enabled() && delivery_pool_ != nullptr && delivery_pool_->available() &&
+        delivery_pool_->present(layer, expert)) {
+        if (const float* stored = delivery_pool_->divisors(layer, expert); stored != nullptr) {
+            std::memcpy(out, stored, sizeof(out));
+            return;
+        }
+    }
+    source_.read_divisors(layer, expert_begin_ + expert, out);
 }
 
 void ExpertRuntime::launch_pull(std::uint32_t layer, std::uint32_t expert, std::uint32_t slot) {
@@ -395,7 +560,7 @@ void ExpertRuntime::launch_pull(std::uint32_t layer, std::uint32_t expert, std::
     CUDA_CHECK(cudaMemcpyAsync(static_cast<std::byte*>(slab_.p) + slot * kPairBytes,
                                staging.data(), kPairBytes, cudaMemcpyHostToDevice, copy_stream_));
     float divisors[3]{};
-    source_.read_divisors(layer, expert_begin_ + expert, divisors);
+    read_divisors(layer, expert, divisors);
     CUDA_CHECK(cudaMemcpyAsync(static_cast<float*>(divisors_.p) + static_cast<std::size_t>(slot) * 3,
                                divisors, sizeof(divisors), cudaMemcpyHostToDevice, copy_stream_));
     CUDA_CHECK(cudaEventRecord(stage_ready_[stage], copy_stream_));
@@ -674,7 +839,7 @@ void ExpertRuntime::run_prefetch_jobs(std::vector<PrefetchJob> jobs) {
                                    staging.data(), kPairBytes, cudaMemcpyHostToDevice,
                                    copy_stream_));
         float divisors[3]{};
-        source_.read_divisors(job.layer, expert_begin_ + job.expert, divisors);
+        read_divisors(job.layer, job.expert, divisors);
         CUDA_CHECK(cudaMemcpyAsync(static_cast<float*>(divisors_.p) +
                                        static_cast<std::size_t>(job.slot) * 3,
                                    divisors, sizeof(divisors), cudaMemcpyHostToDevice,
@@ -749,15 +914,93 @@ void ExpertRuntime::routed_cached_launch(std::uint32_t layer, const Tensor& x,
     ops::moe_routed_nvfp4_cached(x, bank, scratch, route, destination, stream);
 }
 
+bool ExpertRuntime::routed_delivery(std::uint32_t layer, const Tensor& x,
+                                    const ops::MoeNvfp4RouteView& route, Tensor& destination,
+                                    cudaStream_t stream) {
+    if (!delivery_enabled_ || graph_mode_ || route.expert_ids.ne[1] != 1) { return false; }
+    const ScopedDevice scope(device_);
+    delivery_pool_->wait_ready();
+    delivery_->set_stream(stream);
+
+    const std::int32_t begin = static_cast<std::int32_t>(expert_begin_);
+    const std::int32_t end   = begin + static_cast<std::int32_t>(kRankExperts);
+    auto* ids = static_cast<std::int32_t*>(route.expert_ids.data);
+    if (!delivery_pool_->full()) {
+        std::vector<std::int32_t> host_route(static_cast<std::size_t>(kTopK));
+        CUDA_CHECK(cudaMemcpyAsync(host_route.data(), ids, host_route.size() * sizeof(std::int32_t),
+                                   cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        for (const std::int32_t global : host_route) {
+            if (global >= begin && global < end) {
+                delivery_pool_->ensure(layer, static_cast<std::uint32_t>(global - begin), source_);
+            }
+        }
+    }
+    ops::detail::moe_expert_global_to_local_launch(ids,
+        static_cast<std::int32_t*>(delivery_ids_.p), static_cast<std::int32_t>(kTopK),
+        begin, end, stream);
+
+    if (delivery_force_miss_) { delivery_->invalidate(); }
+    // One decode token: every route slot uses the same hidden row, so only one row crosses the bus.
+    const std::array<ExpertDelivery::Input, 1> inputs{{
+        {x.data, static_cast<std::size_t>(TextConfig::hidden) * sizeof(std::uint16_t)}}};
+    const auto call = delivery_->begin(layer, static_cast<const std::int32_t*>(delivery_ids_.p),
+                                       static_cast<std::uint32_t>(kTopK), stream, inputs);
+    delivery_->await(stream);
+
+    // A delivery call's experts may live in cache slots or in a layer bank, so read them through a
+    // global-id pointer table. Clear it first: ids owned by the other rank must stay a miss.
+    CUDA_CHECK(cudaMemsetAsync(delivery_ptrs_.p, 0, delivery_ptrs_.bytes, stream));
+    CUDA_CHECK(cudaMemsetAsync(delivery_cpu_slot_.p, 0xFF, delivery_cpu_slot_.bytes, stream));
+    ops::detail::moe_expert_build_delivery_table_launch(
+        delivery_->tables(layer), static_cast<const std::int32_t*>(delivery_ids_.p),
+        call.missing_ids,
+        static_cast<const float*>(delivery_rank_divisors_.p) +
+            static_cast<std::size_t>(layer) * kRankExperts * 3,
+        begin, static_cast<std::int32_t>(kRankExperts), static_cast<std::int32_t>(kTopK),
+        static_cast<const std::uint8_t**>(delivery_ptrs_.p),
+        static_cast<float*>(delivery_expert_divisors_.p),
+        static_cast<std::int32_t*>(delivery_cpu_slot_.p), stream);
+
+    const ops::detail::MoeNvfp4RouteOutputs outputs{
+        ids, static_cast<float*>(route.coefficients.data),
+        static_cast<float*>(route.shared_gate.data)};
+    const ops::detail::MoeNvfp4Scratch scratch{.activation = activation_scratch()};
+    ops::detail::moe_nvfp4_delivery_gate_up_launch(
+        x, static_cast<const std::uint8_t* const*>(delivery_ptrs_.p),
+        static_cast<const float*>(delivery_expert_divisors_.p),
+        static_cast<const std::int32_t*>(delivery_cpu_slot_.p), scratch, outputs, stream);
+    ops::detail::moe_nvfp4_delivery_down_merged_launch(
+        static_cast<const std::uint8_t* const*>(delivery_ptrs_.p),
+        static_cast<const float*>(delivery_expert_divisors_.p),
+        static_cast<const std::int32_t*>(delivery_cpu_slot_.p), scratch, outputs,
+        static_cast<const float*>(call.products), destination, stream);
+
+    if (stats_ != nullptr) {
+        const auto delivery_stats = delivery_->stats();
+        stats_->expert_cache_hits       = delivery_stats.hits;
+        stats_->expert_cache_misses     = delivery_stats.misses;
+        stats_->expert_cache_miss_bytes = delivery_stats.read_bytes;
+        stats_->expert_cpu_experts      = delivery_stats.cpu_experts;
+        stats_->expert_cpu_pairs        = delivery_stats.cpu_pairs;
+        stats_->expert_cpu_microseconds =
+            static_cast<double>(delivery_products_->cpu_microseconds());
+        stats_->expert_tier_rounds      = tier_rounds_;
+        stats_->expert_tier_swaps       = tier_swaps_;
+    }
+    return true;
+}
+
 void ExpertRuntime::routed_launch(std::uint32_t layer, const Tensor& x,
-                                   const ops::MoeNvfp4RouteView& route, Tensor& destination,
-                                   cudaStream_t stream) {
+                                    const ops::MoeNvfp4RouteView& route, Tensor& destination,
+                                    cudaStream_t stream) {
     const ScopedDevice scope(device_);
     const std::int32_t tokens = route.expert_ids.ne[1];
     if (tokens < 1) { return; }
 
     publish_prefetch(layer, stream);
     record_route(layer, route, stream);
+    if (routed_delivery(layer, x, route, destination, stream)) { return; }
 
     const std::int32_t expert_begin = static_cast<std::int32_t>(expert_begin_);
     const std::int32_t expert_end   = expert_begin + static_cast<std::int32_t>(kRankExperts);

@@ -48,6 +48,12 @@ std::uint64_t parse_u64(const char* text, const char* label) {
     return static_cast<std::uint64_t>(value);
 }
 
+double parse_dma_share(const char* text) {
+    if (std::string_view(text) == "auto") { return -1.0; }
+    const float value = parse_float_in(text, "expert-dma-share", 0.0F, 1.0F);
+    return static_cast<double>(value);
+}
+
 RopeMode parse_rope_mode(const char* text) {
     const std::string value(text);
     if (value == "native") { return RopeMode::Native; }
@@ -215,7 +221,7 @@ std::string serve_usage_text(const char* argv0) {
 
            "[--default-max-tokens N] "
              "[--vision] [--cuda-graph|--no-cuda-graph] [--no-prefix-reuse] [--prefix-cache] "
-              "[--host-cache-mib N] [--expert-cache-mib auto|N] [--expert-cache-profile PATH] [--expert-mode resident|layered] [--expert-residency device|host|disk] [--expert-host-mib N] [--lm-head-draft] [--no-thinking] [--preserve-thinking] "
+               "[--host-cache-mib N] [--expert-cache-mib auto|N] [--expert-cache-profile PATH] [--expert-mode resident|layered] [--expert-residency device|host|disk] [--expert-host-mib N] [--expert-dma-share F|auto] [--expert-cpu-threads N] [--expert-prewarm 0|1|auto] [--prewarm-reserve-gib N] [--lm-head-draft] [--no-thinking] [--preserve-thinking] "
             "[--chat-template-kwargs JSON] [--cors] "
            "[--temperature F] [--top-p F] [--top-k N] [--min-p F] [--presence-penalty F] "
            "[--frequency-penalty F] [--seed N] [--greedy]\n"
@@ -261,6 +267,9 @@ std::string serve_usage_text(const char* argv0) {
             "       pre-reads a pinned host arena and disk names the artifact-backed path explicitly.\n"
             "       --expert-host-mib N sizes the pinned arena (default 4096); pairs outside it fall\n"
             "       back to the artifact. All three modes produce the same tokens.\n"
+            "       --expert-dma-share F|auto sets the CPU share of a narrow call's missing experts\n"
+            "       (default 0: copy every miss to the GPU; auto fits the share to the machine).\n"
+            "       --expert-cpu-threads N bounds that host pool (0: automatic).\n"
             "       --preserve-thinking retains closed-turn assistant reasoning in later prompts\n"
             "       --chat-template-kwargs sets default chat-template options as a JSON object, e.g.\n"
             "       '{\"preserve_thinking\": true, \"reasoning_effort\": \"low\"}'. Supported keys are\n"
@@ -510,6 +519,25 @@ ServeOptions parse_serve_options(int argc, char** argv) {
         } else if (arg == "--expert-host-mib") {
             options.expert_host_mib = static_cast<std::uint32_t>(
                 parse_nonnegative_int(require_value("--expert-host-mib"), "expert-host-mib"));
+        } else if (arg == "--expert-dma-share") {
+            options.expert_dma_share = parse_dma_share(require_value("--expert-dma-share"));
+        } else if (arg == "--expert-cpu-threads") {
+            options.expert_cpu_threads = static_cast<std::uint32_t>(
+                parse_nonnegative_int(require_value("--expert-cpu-threads"), "expert-cpu-threads"));
+        } else if (arg == "--expert-prewarm") {
+            const std::string text = require_value("--expert-prewarm");
+            if (text == "0" || text == "off") {
+                options.expert_prewarm = ExpertPrewarm::Off;
+            } else if (text == "1" || text == "on") {
+                options.expert_prewarm = ExpertPrewarm::On;
+            } else if (text == "auto") {
+                options.expert_prewarm = ExpertPrewarm::Auto;
+            } else {
+                throw std::invalid_argument("--expert-prewarm must be 0, 1 or auto");
+            }
+        } else if (arg == "--prewarm-reserve-gib") {
+            options.prewarm_reserve_gib = static_cast<std::uint32_t>(
+                parse_nonnegative_int(require_value("--prewarm-reserve-gib"), "prewarm-reserve-gib"));
         } else if (arg == "--lm-head-draft") {
             options.speculative.proposal_head = ProposalHead::Optimized;
         } else if (arg == "--no-thinking") {

@@ -58,6 +58,10 @@ struct TextResidentStats {
     std::uint64_t expert_cache_hits      = 0;
     std::uint64_t expert_cache_misses    = 0;
     std::uint64_t expert_cache_miss_bytes = 0;
+    // Three-way decode: experts/pairs left to the host pool and its cumulative CPU compute time.
+    std::uint64_t expert_cpu_experts     = 0;
+    std::uint64_t expert_cpu_pairs       = 0;
+    double expert_cpu_microseconds       = 0;
     std::uint64_t expert_tier_rounds      = 0;
     std::uint64_t expert_tier_swaps       = 0;
     std::uint64_t expert_host_bytes      = 0;

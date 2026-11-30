@@ -36,7 +36,8 @@ __device__ __forceinline__ void moe_nvfp4_probe_routes(
     const std::int32_t* __restrict__ lookup, std::int32_t expert_begin,
     std::int32_t expert_end, std::int32_t* __restrict__ active_ids,
     std::int32_t* __restrict__ miss_ids, std::int32_t* __restrict__ active_count,
-    std::int32_t* __restrict__ miss_count) {
+    std::int32_t* __restrict__ miss_count, std::int32_t* __restrict__ doorbell,
+    std::int32_t generation) {
     std::int32_t active = 0;
     std::int32_t miss   = 0;
     for (std::int32_t entry = 0; entry < entries; ++entry) {
@@ -56,6 +57,10 @@ __device__ __forceinline__ void moe_nvfp4_probe_routes(
     __threadfence_system();
     *active_count = active;
     *miss_count   = miss;
+    if (doorbell != nullptr) {
+        __threadfence_system();
+        *doorbell = generation;
+    }
 }
 
 template <class A>

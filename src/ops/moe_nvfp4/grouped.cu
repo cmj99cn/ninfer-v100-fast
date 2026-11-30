@@ -5,6 +5,7 @@
 
 #include <cuda_bf16.h>
 
+#include <algorithm>
 #include <type_traits>
 
 #include <cstdint>
@@ -271,7 +272,8 @@ __global__ __launch_bounds__(kMoeDecodeThreads) void moe_nvfp4_cached_gate_up_ke
     if (probe.active_count != nullptr && blockIdx.x == 0 && blockIdx.y == 0 &&
         blockIdx.z == 0 && threadIdx.x == 0) {
         moe_nvfp4_probe_routes(ids, kMoeTopK, lookup, expert_begin, expert_end, probe.active_ids,
-                               probe.miss_ids, probe.active_count, probe.miss_count);
+                               probe.miss_ids, probe.active_count, probe.miss_count,
+                               probe.doorbell, probe.generation);
     }
 
     const std::int32_t global = ids[route_idx];
@@ -297,6 +299,50 @@ __global__ __launch_bounds__(kMoeDecodeThreads) void moe_nvfp4_cached_gate_up_ke
 #pragma unroll
         for (int r = 0; r < kRows; ++r) {
             activation_column[rows[r]] = silu(gate[r]) * up[r];
+        }
+    }
+}
+
+__global__ void moe_expert_global_to_local_kernel(const std::int32_t* ids, std::int32_t* local,
+                                                   std::int32_t entries, std::int32_t expert_begin,
+                                                   std::int32_t expert_end) {
+    const std::int32_t at = static_cast<std::int32_t>(blockIdx.x) * static_cast<std::int32_t>(blockDim.x) +
+                            static_cast<std::int32_t>(threadIdx.x);
+    if (at >= entries) { return; }
+    const std::int32_t global = ids[at];
+    local[at] = global >= expert_begin && global < expert_end ? global - expert_begin : -1;
+}
+
+__global__ void moe_expert_build_delivery_lookup_kernel(
+    const void* const* __restrict__ tables, const std::int32_t* __restrict__ local_ids,
+    const std::int32_t* __restrict__ missing, std::uintptr_t payload, std::uint64_t slot_bytes,
+    std::int32_t slot_count, const float* __restrict__ rank_divisors, std::int32_t expert_begin,
+    std::int32_t rank_experts, std::int32_t pairs, std::int32_t* __restrict__ lookup,
+    float* __restrict__ slot_divisors) {
+    const std::int32_t at = static_cast<std::int32_t>(blockIdx.x) * static_cast<std::int32_t>(blockDim.x) +
+                            static_cast<std::int32_t>(threadIdx.x);
+    // `lookup` is global-id indexed like the resident bank's table; the caller cleared it to -1 so
+    // experts owned by the other rank stay a miss. Both sets written here are local-id indexed by
+    // ExpertDelivery, so they are shifted into this rank's global window.
+    if (at < rank_experts && payload != 0 && slot_bytes != 0) {
+        const auto address = reinterpret_cast<std::uintptr_t>(tables[at]);
+        if (address >= payload) {
+            const auto offset = address - payload;
+            if (offset % slot_bytes == 0) {
+                const auto slot = static_cast<std::int32_t>(offset / slot_bytes);
+                if (slot >= 0 && slot < slot_count) {
+                    lookup[expert_begin + at] = slot;
+                    slot_divisors[slot * 3]     = rank_divisors[at * 3];
+                    slot_divisors[slot * 3 + 1] = rank_divisors[at * 3 + 1];
+                    slot_divisors[slot * 3 + 2] = rank_divisors[at * 3 + 2];
+                }
+            }
+        }
+    }
+    if (at < pairs) {
+        const std::int32_t local = local_ids[at];
+        if (local >= 0 && local < rank_experts && missing[at] < 0) {
+            lookup[expert_begin + local] = -at - 2;
         }
     }
 }
@@ -358,7 +404,218 @@ __global__ __launch_bounds__(kMoeDecodeThreads) void moe_nvfp4_cached_down_kerne
     }
 }
 
+
+__global__ void moe_expert_build_delivery_table_kernel(
+    const void* const* __restrict__ tables, const std::int32_t* __restrict__ local_ids,
+    const std::int32_t* __restrict__ missing, const float* __restrict__ rank_divisors,
+    std::int32_t expert_begin, std::int32_t rank_experts, std::int32_t pairs,
+    const std::uint8_t** __restrict__ pointers, float* __restrict__ expert_divisors,
+    std::int32_t* __restrict__ cpu_slot) {
+    const std::int32_t at = static_cast<std::int32_t>(blockIdx.x) * static_cast<std::int32_t>(blockDim.x) +
+                            static_cast<std::int32_t>(threadIdx.x);
+    if (at < rank_experts) {
+        const std::int32_t global = expert_begin + at;
+        pointers[global] = static_cast<const std::uint8_t*>(tables[at]);
+        expert_divisors[global * 3]     = rank_divisors[at * 3];
+        expert_divisors[global * 3 + 1] = rank_divisors[at * 3 + 1];
+        expert_divisors[global * 3 + 2] = rank_divisors[at * 3 + 2];
+    }
+    if (at < pairs) {
+        const std::int32_t local = local_ids[at];
+        if (local >= 0 && local < rank_experts && missing[at] < 0) {
+            cpu_slot[expert_begin + local] = at;
+        }
+    }
+}
+
+template <class A>
+__global__ __launch_bounds__(kMoeDecodeThreads) void moe_nvfp4_delivery_gate_up_kernel(
+    const A* __restrict__ x, const std::uint8_t* const* __restrict__ pointers,
+    const float* __restrict__ expert_divisors, const std::int32_t* __restrict__ cpu_slot,
+    float* __restrict__ activation, const std::int32_t* __restrict__ ids) {
+    constexpr int kRows = kMoeDecodeGateUpTile / kMoeDecodeWarps;
+    const int token     = static_cast<int>(blockIdx.z);
+    const int route_idx = static_cast<int>(blockIdx.x) + token * kMoeTopK;
+    const int row_base  = static_cast<int>(blockIdx.y) * kMoeDecodeGateUpTile;
+    const int warp      = static_cast<int>(threadIdx.x) >> 5;
+    const int lane      = static_cast<int>(threadIdx.x) & 31;
+
+    __shared__ float2 decode_lut[256];
+    __shared__ float scale_lut[256];
+    for (int index = static_cast<int>(threadIdx.x); index < 256;
+         index += static_cast<int>(blockDim.x)) {
+        decode_lut[index] = decode_nvfp4_e2m1x2(static_cast<std::uint8_t>(index));
+        scale_lut[index]  = decode_nvfp4_e4m3(static_cast<std::uint8_t>(index));
+    }
+    __syncthreads();
+
+    const std::int32_t global = ids[route_idx];
+    if (global < 0 || cpu_slot[global] >= 0 || pointers[global] == nullptr) { return; }
+    const std::uint8_t* base = pointers[global];
+    const float* divisors = expert_divisors + static_cast<std::size_t>(global) * 3;
+    const float inverse_gate = 1.0F / divisors[0];
+    const float inverse_up   = 1.0F / divisors[1];
+
+    int rows[kRows];
+#pragma unroll
+    for (int r = 0; r < kRows; ++r) rows[r] = row_base + warp + r * kMoeDecodeWarps;
+    float gate[kRows], up[kRows];
+    cached_gate_up_rows<A, kRows>(base, base + kMoeGateScale, inverse_gate, base + kMoeUpCode,
+                                  base + kMoeUpScale, inverse_up, rows,
+                                  x + static_cast<std::size_t>(token) * kMoeHidden, decode_lut,
+                                  scale_lut, gate, up);
+    if (lane == 0) {
+        float* activation_column = activation + static_cast<std::size_t>(route_idx) * kMoeIntermediate;
+#pragma unroll
+        for (int r = 0; r < kRows; ++r) {
+            activation_column[rows[r]] = silu(gate[r]) * up[r];
+        }
+    }
+}
+
+template <class A>
+__global__ __launch_bounds__(kMoeDecodeThreads) void moe_nvfp4_delivery_down_merged_kernel(
+    const std::uint8_t* const* __restrict__ pointers, const float* __restrict__ expert_divisors,
+    const std::int32_t* __restrict__ cpu_slot, const std::int32_t* __restrict__ ids,
+    const float* __restrict__ coefficients, const float* __restrict__ activation,
+    const float* __restrict__ cpu_contrib, A* __restrict__ destination) {
+    constexpr int kRows = kMoeDecodeDownTile / kMoeDecodeWarps;
+    const int token    = static_cast<int>(blockIdx.y);
+    const int row_base = static_cast<int>(blockIdx.x) * kMoeDecodeDownTile;
+    const int warp     = static_cast<int>(threadIdx.x) >> 5;
+    const int lane     = static_cast<int>(threadIdx.x) & 31;
+
+    __shared__ float2 decode_lut[256];
+    __shared__ float scale_lut[256];
+    for (int index = static_cast<int>(threadIdx.x); index < 256;
+         index += static_cast<int>(blockDim.x)) {
+        decode_lut[index] = decode_nvfp4_e2m1x2(static_cast<std::uint8_t>(index));
+        scale_lut[index]  = decode_nvfp4_e4m3(static_cast<std::uint8_t>(index));
+    }
+    __syncthreads();
+
+    int rows[kRows];
+#pragma unroll
+    for (int r = 0; r < kRows; ++r) rows[r] = row_base + warp + r * kMoeDecodeWarps;
+    float accumulator[kRows];
+#pragma unroll
+    for (int r = 0; r < kRows; ++r) accumulator[r] = 0.0F;
+
+    const std::size_t route_base = static_cast<std::size_t>(token) * kMoeTopK;
+    for (int route = 0; route < kMoeTopK; ++route) {
+        const std::size_t route_at = route_base + static_cast<std::size_t>(route);
+        const std::int32_t global  = ids[route_at];
+        if (global < 0) { continue; }
+        const float coefficient = coefficients[route_at];
+        const std::int32_t cpu = cpu_slot[global];
+        if (cpu >= 0) {
+            if (cpu_contrib != nullptr) {
+                const std::size_t cpu_index = static_cast<std::size_t>(cpu) * kMoeHidden;
+#pragma unroll
+                for (int r = 0; r < kRows; ++r) {
+                    accumulator[r] += coefficient * cpu_contrib[cpu_index + rows[r]];
+                }
+            }
+            continue;
+        }
+        const std::uint8_t* base = pointers[global];
+        if (base == nullptr) { continue; }
+        const float* divisors = expert_divisors + static_cast<std::size_t>(global) * 3;
+        const float inverse_down = 1.0F / divisors[2];
+        const float* source = activation + route_at * kMoeIntermediate;
+        float value[kRows];
+        cached_down_rows<kRows>(base + kMoeDownCode, base + kMoeDownScale, inverse_down, rows,
+                                 source, decode_lut, scale_lut, value);
+#pragma unroll
+        for (int r = 0; r < kRows; ++r) accumulator[r] += coefficient * value[r];
+    }
+
+    A* destination_column = destination + static_cast<std::size_t>(token) * kMoeHidden;
+    if (lane == 0) {
+#pragma unroll
+        for (int r = 0; r < kRows; ++r) {
+            const int row = rows[r];
+            destination_column[row] = MoeAct<A>::from_float(
+                accumulator[r] + MoeAct<A>::to_float(destination_column[row]));
+        }
+    }
+}
+
 } // namespace
+
+void moe_expert_build_delivery_table_launch(const void* const* tables,
+                                             const std::int32_t* local_ids,
+                                             const std::int32_t* missing,
+                                             const float* rank_divisors,
+                                             std::int32_t expert_begin, std::int32_t rank_experts,
+                                             std::int32_t pairs, const std::uint8_t** pointers,
+                                             float* expert_divisors, std::int32_t* cpu_slot,
+                                             cudaStream_t stream) {
+    const std::int32_t threads = std::max(rank_experts, pairs);
+    moe_expert_build_delivery_table_kernel<<<(threads + 255) / 256, 256, 0, stream>>>(
+        tables, local_ids, missing, rank_divisors, expert_begin, rank_experts, pairs, pointers,
+        expert_divisors, cpu_slot);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void moe_nvfp4_delivery_gate_up_launch(const Tensor& x, const std::uint8_t* const* pointers,
+                                        const float* expert_divisors, const std::int32_t* cpu_slot,
+                                        MoeNvfp4Scratch scratch, const MoeNvfp4RouteOutputs& route,
+                                        cudaStream_t stream) {
+    const dim3 grid(kMoeTopK, kMoeIntermediate / kMoeDecodeGateUpTile, x.ne[1]);
+    if (x.dtype == DType::FP16) {
+        moe_nvfp4_delivery_gate_up_kernel<__half><<<grid, kMoeDecodeThreads, 0, stream>>>(
+            static_cast<const __half*>(x.data), pointers, expert_divisors, cpu_slot,
+            scratch.activation, route.ids);
+    } else {
+        moe_nvfp4_delivery_gate_up_kernel<__nv_bfloat16><<<grid, kMoeDecodeThreads, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(x.data), pointers, expert_divisors, cpu_slot,
+            scratch.activation, route.ids);
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void moe_nvfp4_delivery_down_merged_launch(const std::uint8_t* const* pointers,
+                                            const float* expert_divisors,
+                                            const std::int32_t* cpu_slot, MoeNvfp4Scratch scratch,
+                                            const MoeNvfp4RouteOutputs& route,
+                                            const float* cpu_contrib, Tensor& destination,
+                                            cudaStream_t stream) {
+    const dim3 grid(kMoeHidden / kMoeDecodeDownTile, destination.ne[1]);
+    if (destination.dtype == DType::FP16) {
+        moe_nvfp4_delivery_down_merged_kernel<__half><<<grid, kMoeDecodeThreads, 0, stream>>>(
+            pointers, expert_divisors, cpu_slot, route.ids, route.coefficients, scratch.activation,
+            cpu_contrib, static_cast<__half*>(destination.data));
+    } else {
+        moe_nvfp4_delivery_down_merged_kernel<__nv_bfloat16><<<grid, kMoeDecodeThreads, 0, stream>>>(
+            pointers, expert_divisors, cpu_slot, route.ids, route.coefficients, scratch.activation,
+            cpu_contrib, static_cast<__nv_bfloat16*>(destination.data));
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void moe_expert_global_to_local_launch(const std::int32_t* ids, std::int32_t* local,
+                                       std::int32_t entries, std::int32_t expert_begin,
+                                       std::int32_t expert_end, cudaStream_t stream) {
+    moe_expert_global_to_local_kernel<<<(entries + 255) / 256, 256, 0, stream>>>(
+        ids, local, entries, expert_begin, expert_end);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void moe_expert_build_delivery_lookup_launch(const void* const* tables,
+                                             const std::int32_t* local_ids,
+                                             const std::int32_t* missing,
+                                             std::uintptr_t payload, std::uint64_t slot_bytes,
+                                             std::int32_t slot_count, const float* rank_divisors,
+                                             std::int32_t expert_begin, std::int32_t rank_experts,
+                                             std::int32_t pairs, std::int32_t* lookup,
+                                             float* slot_divisors, cudaStream_t stream) {
+    const std::int32_t threads = std::max(rank_experts, pairs);
+    moe_expert_build_delivery_lookup_kernel<<<(threads + 255) / 256, 256, 0, stream>>>(
+        tables, local_ids, missing, payload, slot_bytes, slot_count, rank_divisors, expert_begin,
+        rank_experts, pairs, lookup, slot_divisors);
+    CUDA_CHECK(cudaGetLastError());
+}
 
 void moe_nvfp4_grouped_launch(const Tensor& x, MoeNvfp4BatchedPlanes gate_up,
                               MoeNvfp4BatchedPlanes down, const MoeNvfp4RouteOutputs& route,
@@ -426,8 +683,9 @@ void moe_nvfp4_cached_down_launch(const std::uint8_t* slots, std::uint64_t slot_
     CUDA_CHECK(cudaGetLastError());
 }
 
+
 void moe_nvfp4_cached_launch(const Tensor& x, const std::uint8_t* slots,
-                             std::uint64_t slot_bytes, std::int32_t slot_count,
+                              std::uint64_t slot_bytes, std::int32_t slot_count,
                              const std::int32_t* lookup, const float* divisors,
                              MoeNvfp4Scratch scratch, const MoeNvfp4RouteOutputs& route,
                              Tensor& destination, cudaStream_t stream) {

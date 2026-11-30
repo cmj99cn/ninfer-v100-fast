@@ -188,6 +188,26 @@ ninfer_add_test(ninfer_expert_delivery_framework_test
   SOURCES test_expert_delivery_framework.cpp
   LIBRARIES ninfer_core)
 target_link_libraries(ninfer_expert_delivery_framework_test PRIVATE CUDA::cuda_driver)
+# Verbatim port of upstream tests/test_expert_delivery.cu with a fork-local cpu.balance case.
+# Needs a device; SKIP_RETURN_CODE 77 matches the upstream main()'s no-device exit.
+ninfer_add_test(ninfer_expert_delivery_test
+  SOURCES test_expert_delivery.cu
+  LIBRARIES ninfer_core)
+target_link_libraries(ninfer_expert_delivery_test PRIVATE CUDA::cudart CUDA::cuda_driver)
+set_tests_properties(ninfer_expert_delivery_test PROPERTIES SKIP_RETURN_CODE 77)
+# F2: the family adapter computes the same NVFP4 products as the committed CPU Op and merges them
+# in route-slot FP32 order. Host-only; no artifact or device.
+ninfer_add_test(ninfer_nvfp4_expert_cpu_products_test
+  SOURCES targets/qwen3_8_flash_next/test_nvfp4_expert_cpu_products.cpp
+  LIBRARIES ninfer_flash_next_package ninfer_core)
+target_link_libraries(ninfer_nvfp4_expert_cpu_products_test PRIVATE CUDA::cuda_driver)
+# F2 integration: GPU slot bank + copy engine + CPU products through the real ExpertDelivery, with
+# a route-slot FP32 merge oracle and a narrow-call A/B. Needs a device.
+ninfer_add_test(ninfer_nvfp4_expert_delivery_three_way_test
+  SOURCES targets/qwen3_8_flash_next/test_nvfp4_expert_delivery_three_way.cpp
+  LIBRARIES ninfer_flash_next_package ninfer_ops ninfer_core)
+target_link_libraries(ninfer_nvfp4_expert_delivery_three_way_test PRIVATE CUDA::cudart CUDA::cuda_driver)
+set_tests_properties(ninfer_nvfp4_expert_delivery_three_way_test PROPERTIES SKIP_RETURN_CODE 77)
 
 # Upstream ExpertTier policy oracle plus this fork's artifact byte oracle.
 ninfer_add_test(ninfer_expert_tier_test
@@ -197,6 +217,11 @@ target_link_libraries(ninfer_expert_tier_test PRIVATE CUDA::cudart)
 add_test(NAME ninfer_expert_tier_artifact_test COMMAND ninfer_expert_tier_test artifact)
 set_tests_properties(ninfer_expert_tier_artifact_test PROPERTIES SKIP_RETURN_CODE 77)
 
+# Host-only budget math and hot-to-cold order for the background page-cache prewarmer.
+ninfer_add_test(ninfer_flash_next_page_cache_prewarm_test
+  SOURCES targets/qwen3_8_flash_next/test_page_cache_prewarm.cpp
+  LIBRARIES ninfer_flash_next_package)
+target_link_libraries(ninfer_flash_next_page_cache_prewarm_test PRIVATE CUDA::cudart)
 # Host-only planning layer of the per-rank expert residency cache; the device layer is gated.
 ninfer_add_test(ninfer_flash_next_expert_cache_test
   SOURCES targets/qwen3_8_flash_next/test_expert_cache.cpp
@@ -329,6 +354,17 @@ target_include_directories(ninfer_flash_next_engine_bench PRIVATE
   ${PROJECT_SOURCE_DIR}/third_party
   ${CUDAToolkit_INCLUDE_DIRS})
 target_link_libraries(ninfer_flash_next_engine_bench PRIVATE ninfer_engine CUDA::cudart)
+
+# Startup prewarm evidence tool: runs the production planner/worker over the real artifact and
+# samples mincore residency. Re-runnable host tool, not a ctest case.
+add_executable(ninfer_flash_next_prewarm_probe
+  ${PROJECT_SOURCE_DIR}/tools/bench/flash_next_prewarm_probe.cpp)
+target_include_directories(ninfer_flash_next_prewarm_probe PRIVATE
+  ${PROJECT_SOURCE_DIR}/include
+  ${PROJECT_SOURCE_DIR}/src
+  ${PROJECT_SOURCE_DIR}/third_party
+  ${CUDAToolkit_INCLUDE_DIRS})
+target_link_libraries(ninfer_flash_next_prewarm_probe PRIVATE ninfer_flash_next_package CUDA::cudart)
 
 add_executable(ninfer_flash_next_text_nll
   ${PROJECT_SOURCE_DIR}/tools/bench/flash_next_text_nll.cpp)

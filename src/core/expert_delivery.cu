@@ -2111,6 +2111,7 @@ ExpertDelivery::ExpertDelivery(const RankContext& rank, std::vector<std::filesys
                                std::vector<ExpertDeliveryLayer> layers, ExpertDeliveryOptions options)
     : impl_(std::make_unique<Impl>(rank, std::move(files), std::move(layers), options)) {}
 ExpertDelivery::~ExpertDelivery() = default;
+void ExpertDelivery::set_stream(cudaStream_t stream) noexcept { impl_->rank.stream = stream; }
 
 ExpertDelivery::Call ExpertDelivery::begin(std::size_t index, const std::int32_t* ids,
                                            std::uint32_t pairs, cudaStream_t stream,
@@ -2166,6 +2167,15 @@ void ExpertDelivery::await(cudaStream_t stream) {
 }
 const void* const* ExpertDelivery::tables(std::size_t layer) const {
     return static_cast<const void* const*>(impl_->layers.at(layer).tables.p);
+}
+ExpertDelivery::BankView ExpertDelivery::bank_view(std::size_t layer) const noexcept {
+    const auto& p = *impl_;
+    if (layer >= p.layers.size() || p.cache.p == nullptr) { return {}; }
+    const auto pool_index = p.layers[layer].pool;
+    if (pool_index >= p.pools.size()) { return {}; }
+    const auto& pool = p.pools[pool_index];
+    return {static_cast<const std::uint8_t*>(p.cache.p) + pool.base, pool.slot_bytes,
+            static_cast<std::int32_t>(pool.count)};
 }
 bool ExpertDelivery::alias_aligned(std::size_t layer, std::size_t alias,
                                    std::uint64_t bytes) const {

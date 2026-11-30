@@ -160,6 +160,50 @@ void check_expert_residency() {
         invalid_rejected = true;
     }
     check(invalid_rejected, "an invalid --expert-residency value was accepted");
+
+    check(parse_cli(base()).expert_dma_share == 0.0,
+          "--expert-dma-share is not zero by default");
+    check(parse_cli(with({"--expert-dma-share", "0.25"})).expert_dma_share == 0.25,
+          "--expert-dma-share F did not reach the CLI options");
+    check(parse_cli(with({"--expert-dma-share", "auto"})).expert_dma_share == -1.0,
+          "--expert-dma-share auto did not reach the CLI options");
+    check(parse_cli(with({"--expert-cpu-threads", "4"})).expert_cpu_threads == 4,
+          "--expert-cpu-threads did not reach the CLI options");
+    bool share_rejected = false;
+    try {
+        (void)parse_cli(with({"--expert-dma-share", "1.5"}));
+    } catch (const std::invalid_argument&) {
+        share_rejected = true;
+    }
+    check(share_rejected, "an out-of-range --expert-dma-share was accepted");
+    check(parse_cli(with({"--pcie-frac", "0.75"})).expert_dma_share == 0.25,
+          "--pcie-frac F did not map to the complementary CPU share");
+    check(parse_cli(with({"--pcie-frac", "auto"})).expert_dma_share == -1.0,
+          "--pcie-frac auto did not select the fitted share");
+    check(parse_cli(with({"--pool-workers", "6"})).expert_cpu_threads == 6,
+          "--pool-workers did not reach the CPU pool bound");
+
+    check(parse_cli(base()).expert_prewarm == ninfer::ExpertPrewarm::Auto,
+          "background prewarm is not auto by default");
+    check(parse_cli(base()).prewarm_reserve_gib == 12, "the prewarm reserve is not 12 GiB by default");
+    check(parse_cli(with({"--expert-prewarm", "0"})).expert_prewarm == ninfer::ExpertPrewarm::Off,
+          "--expert-prewarm 0 did not disable prewarm");
+    check(parse_cli(with({"--expert-prewarm", "1"})).expert_prewarm == ninfer::ExpertPrewarm::On,
+          "--expert-prewarm 1 did not enable prewarm");
+    check(parse_cli(with({"--expert-prewarm", "auto"})).expert_prewarm == ninfer::ExpertPrewarm::Auto,
+          "--expert-prewarm auto was not accepted");
+    check(parse_cli(with({"--prewarm-reserve-gib", "24"})).prewarm_reserve_gib == 24,
+          "--prewarm-reserve-gib did not reach the CLI options");
+    bool prewarm_rejected = false;
+    try {
+        (void)parse_cli(with({"--expert-prewarm", "maybe"}));
+    } catch (const std::invalid_argument&) {
+        prewarm_rejected = true;
+    }
+    check(prewarm_rejected, "an invalid --expert-prewarm value was accepted");
+    check(parse_cli(with({"--expert-cache-profile", "profile.txt"})).expert_cache_profile ==
+              "profile.txt",
+          "--expert-cache-profile did not reach the CLI options");
 }
 
 // The option surface is a contract with the operator, not only with the parser: an option that
@@ -176,6 +220,18 @@ void check_documented() {
           "--expert-residency is missing from the CLI usage text");
     check(usage.find("--expert-host-mib") != std::string::npos,
           "--expert-host-mib is missing from the CLI usage text");
+    check(usage.find("--expert-dma-share") != std::string::npos,
+          "--expert-dma-share is missing from the CLI usage text");
+    check(usage.find("--expert-cpu-threads") != std::string::npos,
+          "--expert-cpu-threads is missing from the CLI usage text");
+    check(usage.find("--pcie-frac") != std::string::npos,
+          "--pcie-frac is missing from the CLI usage text");
+    check(usage.find("--pool-workers") != std::string::npos,
+          "--pool-workers is missing from the CLI usage text");
+    check(usage.find("--expert-prewarm") != std::string::npos,
+          "--expert-prewarm is missing from the CLI usage text");
+    check(usage.find("--prewarm-reserve-gib") != std::string::npos,
+          "--prewarm-reserve-gib is missing from the CLI usage text");
 }
 
 } // namespace

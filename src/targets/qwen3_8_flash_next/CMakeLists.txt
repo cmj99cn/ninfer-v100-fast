@@ -10,6 +10,9 @@ add_library(ninfer_flash_next_package STATIC
   ${CMAKE_CURRENT_SOURCE_DIR}/impl/load/bindings.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/impl/load/expert_cache.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/impl/load/expert_host_arena.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/impl/load/host_expert_pool.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/impl/load/nvfp4_expert_cpu_products.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/impl/load/page_cache_prewarm.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/impl/load/expert_runtime.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/impl/load/geometry.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/impl/load/mtp_bindings.cpp

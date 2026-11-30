@@ -54,6 +54,11 @@ struct Options {
     std::string expert_mode = "resident";
     std::string expert_residency = "device";
     std::uint32_t expert_host_mib = 4096;
+    std::string expert_dma_share = "0";
+    std::uint32_t expert_cpu_threads = 0;
+    std::string expert_prewarm = "auto";
+    std::uint32_t prewarm_reserve_gib = 12;
+    std::string kv_cache = "int8";
 };
 
 void require(bool condition, const std::string& message) {
@@ -153,6 +158,26 @@ Options parse_options(int argc, char** argv) {
                     "--expert-residency must be device, host or disk");
         } else if (arg == "--expert-host-mib") {
             options.expert_host_mib = static_cast<std::uint32_t>(std::stoul(next()));
+        } else if (arg == "--expert-dma-share") {
+            options.expert_dma_share = next();
+            require(options.expert_dma_share == "auto" ||
+                        (std::stod(options.expert_dma_share) >= 0.0 &&
+                         std::stod(options.expert_dma_share) <= 1.0),
+                    "--expert-dma-share must be 0..1 or auto");
+        } else if (arg == "--expert-cpu-threads") {
+            options.expert_cpu_threads = static_cast<std::uint32_t>(std::stoul(next()));
+        } else if (arg == "--expert-prewarm") {
+            options.expert_prewarm = next();
+            require(options.expert_prewarm == "0" || options.expert_prewarm == "1" ||
+                        options.expert_prewarm == "auto",
+                    "--expert-prewarm must be 0, 1 or auto");
+        } else if (arg == "--prewarm-reserve-gib") {
+            options.prewarm_reserve_gib = static_cast<std::uint32_t>(std::stoul(next()));
+        } else if (arg == "--kv-cache") {
+            options.kv_cache = next();
+            require(options.kv_cache == "bf16" || options.kv_cache == "int8" ||
+                        options.kv_cache == "iq4nl",
+                    "--kv-cache must be bf16, int8 or iq4nl");
         } else {
             throw std::invalid_argument("unknown argument " + arg);
         }
@@ -192,6 +217,18 @@ EngineOptions engine_options(const Options& options) {
                                         ? ninfer::ExpertResidency::Disk
                                         : ninfer::ExpertResidency::Device;
     engine.expert_host_mib = options.expert_host_mib;
+    engine.expert_dma_share = options.expert_dma_share == "auto"
+                                  ? -1.0
+                                  : std::stod(options.expert_dma_share);
+    engine.expert_cpu_threads = options.expert_cpu_threads;
+    engine.expert_prewarm = options.expert_prewarm == "0"
+                                ? ninfer::ExpertPrewarm::Off
+                                : (options.expert_prewarm == "1" ? ninfer::ExpertPrewarm::On
+                                                                 : ninfer::ExpertPrewarm::Auto);
+    engine.prewarm_reserve_gib = options.prewarm_reserve_gib;
+    engine.kv_cache = options.kv_cache == "bf16" ? ninfer::KvCacheStorage::BFloat16
+                      : options.kv_cache == "iq4nl" ? ninfer::KvCacheStorage::Int4NLGroup32
+                                                    : ninfer::KvCacheStorage::Int8Group64;
     engine.speculative.backend      = ninfer::product::parse_speculative_backend(options.spec);
     engine.speculative.draft_tokens = options.draft_tokens;
     if (engine.speculative.backend == ninfer::SpeculativeBackend::DFlash2) {
@@ -348,10 +385,14 @@ Json run_probe(const Options& options) {
           {"first_token_seconds", batched.timings.first_token_seconds},
           {"decode_seconds", batched.timings.decode_seconds},
           {"total_seconds", batched.timings.total_seconds}}},
-        {"expert",
-         {{"hits", after.expert_cache_hits - before.expert_cache_hits},
-          {"misses", after.expert_cache_misses - before.expert_cache_misses},
-          {"miss_bytes", after.expert_cache_miss_bytes - before.expert_cache_miss_bytes}}},
+         {"expert",
+          {{"hits", after.expert_cache_hits - before.expert_cache_hits},
+           {"misses", after.expert_cache_misses - before.expert_cache_misses},
+           {"miss_bytes", after.expert_cache_miss_bytes - before.expert_cache_miss_bytes},
+           {"cpu_experts", after.expert_cpu_experts - before.expert_cpu_experts},
+           {"cpu_pairs", after.expert_cpu_pairs - before.expert_cpu_pairs},
+           {"cpu_microseconds",
+            after.expert_cpu_microseconds - before.expert_cpu_microseconds}}},
         {"memory", memory_json(after)},
         {"device", device_json(0)},
     };
@@ -375,6 +416,9 @@ Json run_bench(const Options& options) {
         std::uint64_t hits_sum    = 0;
         std::uint64_t misses_sum  = 0;
         std::uint64_t miss_bytes  = 0;
+        std::uint64_t total_cpu_experts = 0;
+        std::uint64_t total_cpu_pairs   = 0;
+        double total_cpu_microseconds   = 0.0;
         std::uint64_t tier_rounds_sum = 0;
         std::uint64_t tier_swaps_sum  = 0;
         double ttft_sum           = 0.0;
@@ -409,6 +453,11 @@ Json run_bench(const Options& options) {
                 {"expert_hits", hits},
                 {"expert_misses", misses},
                 {"expert_miss_bytes", missed_bytes},
+                {"expert_cpu_experts",
+                 after.expert_cpu_experts - before.expert_cpu_experts},
+                {"expert_cpu_pairs", after.expert_cpu_pairs - before.expert_cpu_pairs},
+                {"expert_cpu_microseconds",
+                 after.expert_cpu_microseconds - before.expert_cpu_microseconds},
                 {"expert_hit_rate",
                  hits + misses == 0 ? 1.0 : static_cast<double>(hits) / static_cast<double>(hits + misses)},
                 {"expert_tier_rounds", after.expert_tier_rounds - before.expert_tier_rounds},
@@ -421,6 +470,10 @@ Json run_bench(const Options& options) {
             hits_sum += hits;
             misses_sum += misses;
             miss_bytes += missed_bytes;
+            total_cpu_experts += after.expert_cpu_experts - before.expert_cpu_experts;
+            total_cpu_pairs += after.expert_cpu_pairs - before.expert_cpu_pairs;
+            total_cpu_microseconds +=
+                after.expert_cpu_microseconds - before.expert_cpu_microseconds;
             tier_rounds_sum += after.expert_tier_rounds - before.expert_tier_rounds;
             tier_swaps_sum += after.expert_tier_swaps - before.expert_tier_swaps;
         }
@@ -438,6 +491,9 @@ Json run_bench(const Options& options) {
               {"expert_hits", hits_sum},
               {"expert_misses", misses_sum},
               {"expert_miss_bytes", miss_bytes},
+              {"expert_cpu_experts", total_cpu_experts},
+              {"expert_cpu_pairs", total_cpu_pairs},
+              {"expert_cpu_microseconds", total_cpu_microseconds},
               {"expert_hit_rate",
                hits_sum + misses_sum == 0
                    ? 1.0
@@ -467,8 +523,10 @@ Json run_bench(const Options& options) {
           {"expert_mode", options.expert_mode},
           {"expert_residency", options.expert_residency},
           {"expert_host_mib", options.expert_host_mib},
+          {"expert_dma_share", options.expert_dma_share},
+          {"expert_cpu_threads", options.expert_cpu_threads},
           {"max_concurrency", kMaxConcurrency},
-          {"kv_cache", "MixedBf16Fp16"}}},
+          {"kv_cache", options.kv_cache}}},
         {"cuda_runtime", std::to_string(runtime_version / 1000) + "." +
                              std::to_string((runtime_version % 1000) / 10)},
         {"device", device_json(0)},

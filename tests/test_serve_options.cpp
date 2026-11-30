@@ -506,6 +506,35 @@ int main() {
                       "--expert-residency is missing from the serving usage text");
     failures += check(serve_usage.find("--expert-host-mib") != std::string::npos,
                       "--expert-host-mib is missing from the serving usage text");
+    failures += check(expert_default.expert_dma_share == 0.0 &&
+                          expert_default.expert_cpu_threads == 0,
+                      "the serve CPU expert share is not all-GPU by default");
+    const ServeOptions expert_coop = parse({"ninfer-serve", "model.ninfer", "--expert-dma-share",
+                                            "0.25", "--expert-cpu-threads", "4"});
+    failures += check(expert_coop.expert_dma_share == 0.25 && expert_coop.expert_cpu_threads == 4,
+                      "--expert-dma-share / --expert-cpu-threads did not reach serving options");
+    const ServeOptions expert_auto =
+        parse({"ninfer-serve", "model.ninfer", "--expert-dma-share", "auto"});
+    failures += check(expert_auto.expert_dma_share == -1.0,
+                      "--expert-dma-share auto did not reach serving options");
+    failures += check(serve_usage.find("--expert-dma-share") != std::string::npos &&
+                          serve_usage.find("--expert-cpu-threads") != std::string::npos,
+                      "the CPU expert share flags are missing from the serving usage text");
+    failures += check(expert_default.expert_prewarm == ninfer::ExpertPrewarm::Auto &&
+                          expert_default.prewarm_reserve_gib == 12,
+                      "the serve page-cache prewarm defaults are not auto / 12 GiB");
+    const ServeOptions expert_prewarm =
+        parse({"ninfer-serve", "model.ninfer", "--expert-prewarm", "1", "--prewarm-reserve-gib", "24"});
+    failures += check(expert_prewarm.expert_prewarm == ninfer::ExpertPrewarm::On &&
+                          expert_prewarm.prewarm_reserve_gib == 24,
+                      "--expert-prewarm / --prewarm-reserve-gib did not reach serving options");
+    const ServeOptions expert_prewarm_off =
+        parse({"ninfer-serve", "model.ninfer", "--expert-prewarm", "0"});
+    failures += check(expert_prewarm_off.expert_prewarm == ninfer::ExpertPrewarm::Off,
+                      "--expert-prewarm 0 did not disable serving prewarm");
+    failures += check(serve_usage.find("--expert-prewarm") != std::string::npos &&
+                          serve_usage.find("--prewarm-reserve-gib") != std::string::npos,
+                      "the page-cache prewarm flags are missing from the serving usage text");
 
     if (failures == 0) { std::cout << "ok\n"; }
     return failures == 0 ? 0 : 1;
