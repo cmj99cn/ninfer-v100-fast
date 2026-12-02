@@ -33,6 +33,8 @@ runtime::ResolvedRequestOptions resolve_request_options(const ModelSamplingDefau
     resolved.execution.prefix_reuse_hint       = options.execution.prefix_reuse_hint;
     resolved.stop                              = std::move(options.stop);
     resolved.output                            = options.output;
+    resolved.tool_choice                       = std::move(options.tool_choice);
+    resolved.constraint                        = std::move(options.constraint);
     return resolved;
 }
 
@@ -159,7 +161,8 @@ concept ExecutorCompatible = requires (Instance& instance) {
     instance.program->set_shared_tier_owner(std::uint64_t{0});
     instance.program->decode_mixed_batch(std::span<const std::uint32_t>{},
                                          std::span<const runtime::RoundBudget>{},
-                                         std::uint32_t{0});
+                                         std::uint32_t{0},
+                                         std::span<const runtime::GrammarMask>{});
     instance.program->supports_mixed_unit();
     instance.program->mixed_owner_eligible(std::uint32_t{0});
 };

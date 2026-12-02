@@ -174,7 +174,7 @@ Paged KV trim extent would discard cache-owned pages
 
 ## 10. 工具调用解析器严格性缺口（vs vLLM qwen3_coder）
 
-**文件**：`src/serve/tool_call_parser.cpp`（解析）+ `src/serve/generation_service.cpp:411-418`（调用点，对整段文本解析）
+**文件**：tool 解析已收口到 shared `ninfer::qwen_frontend::ToolCallOutputDecoder`（`src/frontend/qwen_tool_call_output_decoder.*`）；serve `ninfer::serve::GenerationService::run` 只消费 core-origin `GenerationResult.tool_calls`，**不再有 serve raw rescan**——superseded `ninfer::serve::parse_qwen_tool_call_output` + `ParsedToolCallOutput` 已移除，`ninfer::serve::ToolCallStreamFilter` 仅做 no-leak streaming 投影、不产 tool。
 
 **背景**：与 1cat-vLLM 的 `qwen3coder_tool_parser.py` 对比，两边对**标准 XML 输出**
 `<tool_call><function=NAME><parameter=P>value</parameter></function></tool_call>`

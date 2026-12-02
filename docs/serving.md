@@ -433,11 +433,12 @@ Responses function definitions are flat rather than Chat Completions' nested `fu
 ```
 
 NInfer renders these definitions in the Qwen prompt and parses model output into separate
-`function_call` output Items. Each output has a protocol Item `id` (`fc_...`) and a distinct
-`call_id` (`call_...`). The client executes the function and sends a `function_call_output` Item in
-a later request. NInfer does not execute functions or enforce JSON Schema through constrained
-decoding, so `strict:true`, `tool_choice:required`, named tool choice, hosted tools, MCP tools, and
-custom free-form tools are rejected.
+`function_call` output Items through the model-owned core output session. Each output has a
+protocol Item `id` (`fc_...`) and a distinct `call_id` (`call_...`). The client executes the
+function and sends a `function_call_output` Item in a later request. Declared tools still use the
+shared core tool grammar; this Responses adapter additionally rejects `strict:true`,
+`tool_choice:required`, named tool choice, hosted tools, MCP tools, and custom free-form tools.
+NInfer does not execute functions.
 
 ### Response object and usage
 
@@ -493,16 +494,19 @@ The normal lifecycle is:
 Function arguments use `response.function_call_arguments.delta` and `.done`. IDs, output indices,
 and content indices remain stable, and concatenated deltas equal the terminal Item. Responses SSE
 does not emit the Chat Completions `[DONE]` sentinel. With tools enabled, ordinary answer text still
-streams immediately; only an ambiguous `<tool_call>` suffix or the structured tool region is held.
-Malformed tool markup is flushed back as ordinary text without losing bytes, except that a
-`<tool_call>` left unclosed by an output-limit or context-capacity finish is withheld from
-`content` instead: its dangling syntax is discarded, the finish reason stays `length`, and the
-text preceding the call is returned normally.
+streams immediately. The target output session owns `<tool_call>` framing and emits structured tool
+events (`ToolCallStart`, `ToolArgumentsDelta`, `ToolCallEnd`) rather than leaving the markup for
+serve to rescan. Malformed structure after a recognized declared-tool header fails that request
+with `invalid_tool_output`; an incomplete call cut off by an output-limit or context-capacity finish
+is withheld, remains non-executable, and the finish reason stays `length`.
 
 Tool-call arguments are decoded against the declared tool schema: a parameter whose schema admits
 a string keeps the tag payload verbatim (a numeric-looking zip code stays a string), while other
 parameters are JSON-decoded. Python-style literals `True`, `False`, and `None` emitted by the
-checkpoint are accepted and normalized to JSON `true`, `false`, and `null`.
+checkpoint are accepted and normalized to JSON `true`, `false`, and `null`. Declared tools use the
+same contract for prompt rendering, the core output decoder, and the XGrammar tool-call constraint;
+the grammar permits only complete frames, unique declared parameter names, and the closing
+`</parameter>`, `</function>`, and `</tool_call>` sequence.
 
 ### Local response state and resources
 
@@ -825,8 +829,14 @@ context-capacity finishes map to `length`/ `max_tokens`; ordinary model or strin
 `stop`/ `end_turn`.
 
 Function tools are rendered into the model prompt and generated calls are parsed into protocol
-responses. NInfer does not execute tools and does not enforce client JSON Schema through constrained
-decoding.
+responses by the model-owned output session, not by a serving-layer rescan of raw content. Declared
+tools share one contract across prompt rendering, structured `OutputEvent` decoding, and the
+XGrammar tool-call constraint. Requests with tools enable basic structural constraints by default:
+the grammar allows only complete `<tool_call>` frames with declared unique parameter names and
+explicit closers. String-valued schema parameters keep raw text; other parameters are JSON-decoded,
+and `strict:true` additionally checks required, unknown, type, and `additionalProperties` rules.
+Malformed constrained output is a request-local `invalid_tool_output`; an incomplete call is never
+executed. NInfer does not execute tools.
 
 Prompt-token usage includes chat-template and expanded media tokens. Generated-token usage comes
 from accepted output token IDs, including a stop token whose decoded text may be withheld.

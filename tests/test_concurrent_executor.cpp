@@ -114,7 +114,8 @@ q36::FrontendResources resources() {
          added(248045, "<|im_start|>", true), added(248046, "<|im_end|>", true),
          added(248053, "<|vision_start|>", true), added(248054, "<|vision_end|>", true),
          added(248056, "<|image_pad|>", true), added(248057, "<|video_pad|>", true),
-         added(248068, "<think>"), added(248069, "</think>")});
+         added(248068, "<think>"), added(248069, "</think>"),
+         added(40, "<tool_call>\n<function=f>\n</function>\n</tool_call>")});
     result.tokenizer_json =
         nlohmann::json{{"model",
                         {{"type", "BPE"},
@@ -278,7 +279,8 @@ public:
 
     bool supports_mixed_unit() const noexcept { return false; }
     rt::MixedBatchResult decode_mixed_batch(std::span<const std::uint32_t>,
-                                            std::span<const rt::RoundBudget>, std::uint32_t) {
+                                            std::span<const rt::RoundBudget>, std::uint32_t,
+                                            std::span<const rt::GrammarMask> = {}) {
         throw std::logic_error("scripted program has no mixed unit");
     }
 
@@ -771,6 +773,369 @@ void test_protected_head_blocked_by_cache_residency(const q36::Frontend& fronten
     (void)a; // A is cancelled when its handle is destroyed; the Engine must still be alive.
 }
 
+// Task 5: grammar token masks must reach Program::decode_batch before sampling, temporary
+// grammar lookahead must not mutate grammar state, and output accepts only accepted_prefix.
+// The fake Program deliberately samples a disallowed token when no mask reaches it; a correct
+// executor must supply the allowed mask before sampling so the sampled token is from the mask.
+constexpr ninfer::TokenId kGrammarAllowed = 1;
+constexpr ninfer::TokenId kGrammarDisallowed = 2;
+constexpr std::size_t kGrammarMaskWords = 1;
+
+class GrammarOutputSession {
+public:
+    GrammarOutputSession() = default;
+    GrammarOutputSession(GrammarOutputSession&&) noexcept = default;
+    GrammarOutputSession& operator=(GrammarOutputSession&&) noexcept = default;
+    GrammarOutputSession(const GrammarOutputSession&) = delete;
+    GrammarOutputSession& operator=(const GrammarOutputSession&) = delete;
+
+    [[nodiscard]] rt::OutputDecision preview(std::span<const ninfer::TokenId> tokens,
+                                             std::uint32_t, ninfer::FinishReason) {
+        ++preview_calls;
+        last_accepted_prefix = static_cast<std::uint32_t>(tokens.size());
+        previewed_total += tokens.size();
+        return rt::OutputDecision{.accepted_tokens = static_cast<std::uint32_t>(tokens.size()),
+                                  .finish_reason = previewed_total >= output_limit_after
+                                                       ? ninfer::FinishReason::OutputLimit
+                                                       : ninfer::FinishReason::None};
+    }
+    [[nodiscard]] rt::OutputDecision preview_terminal(ninfer::FinishReason reason) {
+        return rt::OutputDecision{.accepted_tokens = 0, .finish_reason = reason};
+    }
+    [[nodiscard]] std::vector<ninfer::OutputEvent> commit_preview() {
+        ++output_commits;
+        return {};
+    }
+    void discard_preview() noexcept { ++output_discards; }
+    [[nodiscard]] std::vector<ninfer::GeneratedToolCall> take_tool_calls() noexcept { return {}; }
+    [[nodiscard]] std::uint32_t reasoning_tokens() const noexcept { return 0; }
+    [[nodiscard]] std::optional<std::string> output_error() const noexcept { return std::nullopt; }
+
+    [[nodiscard]] bool constrained() const noexcept { return true; }
+    [[nodiscard]] std::size_t grammar_mask_words() const noexcept { return kGrammarMaskWords; }
+    [[nodiscard]] std::uint32_t grammar_masks(std::span<const ninfer::TokenId> drafts,
+                                              std::span<std::uint32_t> words) const {
+        (void)drafts;
+        std::fill(words.begin(), words.end(), 0U);
+        if (words.size() >= kGrammarMaskWords) { words[0] = (1U << kGrammarAllowed); }
+        return 0;
+    }
+
+    int preview_calls = 0;
+    std::uint32_t last_accepted_prefix = 0;
+    std::size_t previewed_total = 0;
+    std::size_t output_limit_after = 2;
+    int output_commits = 0;
+    int output_discards = 0;
+};
+
+struct GrammarPlan {
+    rt::RequestPlanSummary value;
+    [[nodiscard]] const rt::RequestPlanSummary& summary() const noexcept { return value; }
+};
+
+class GrammarProgram {
+public:
+    [[nodiscard]] rt::AdmissionResources admission_capacity() const noexcept {
+        return rt::AdmissionResources{.active_lanes = mixed_enabled ? 2u : 1u, .main_kv_pages = 1, .backend_kv_pages = 0};
+    }
+    [[nodiscard]] rt::AdmissionResources admission_cache_residue() const noexcept { return {}; }
+    [[nodiscard]] ninfer::MetricsSnapshot metrics() const noexcept { return {}; }
+    [[nodiscard]] bool mixed_owner_eligible(std::uint32_t) const noexcept { return mixed_enabled; }
+    void enable_peer_egress_check(bool) noexcept {}
+    [[nodiscard]] std::uint64_t peer_egress_check_rounds() const noexcept { return 0; }
+    [[nodiscard]] std::uint64_t peer_egress_check_mismatches() const noexcept { return 0; }
+
+    [[nodiscard]] GrammarPlan plan_request_base(const q36::PreparedPrompt& prompt,
+                                                const rt::ResolvedExecutionOptions& execution) const {
+        const std::uint32_t output_tokens = execution.requested_output_tokens;
+        return GrammarPlan{rt::RequestPlanSummary{
+            .prompt_tokens = prompt.summary().prompt_tokens,
+            .reusable_prompt_tokens = 0,
+            .requested_output_tokens = output_tokens,
+            .effective_output_tokens = output_tokens,
+            .effective_limit_reason = ninfer::FinishReason::OutputLimit,
+            .transient_bytes = 0,
+            .transient_alignment = 1,
+            .admission = rt::AdmissionResources{.active_lanes = 1, .main_kv_pages = 1},
+            .service_work_quanta = output_tokens,
+        }};
+    }
+    [[nodiscard]] GrammarPlan plan_request_for_lane(std::uint32_t, const q36::PreparedPrompt&,
+                                                    const GrammarPlan& base) const { return base; }
+    [[nodiscard]] bool can_admit_lane(std::uint32_t, const GrammarPlan&) const noexcept { return true; }
+    [[nodiscard]] bool can_admit_lane_after_retained_eviction(std::uint32_t, const GrammarPlan&) const noexcept { return true; }
+
+    [[nodiscard]] rt::PrefillStepResult start_prefill_lane(std::uint32_t lane, q36::PreparedPrompt&& prompt,
+                                                           GrammarPlan&&, rt::TransientRegion) {
+        (void)prompt;
+        lane_active = true;
+        const ninfer::TokenId token = kGrammarAllowed;
+        // Mixed-unit staging: a partial first chunk keeps this lane as the staged prefill owner so
+        // the executor can fold its next chunk into a mixed round with already-decoding lanes.
+        const bool complete = !(mixed_enabled && partial_prefill_owner == lane);
+        return rt::PrefillStepResult{
+            .summary = rt::BeginSummary{.prompt_tokens = 1,
+                                        .reused_prompt_tokens = 0,
+                                        .prefix_reuse_path = ninfer::PrefixReusePath::FullReset},
+            .round = rt::GeneratedRound{.tokens = std::span<const ninfer::TokenId>(&token, 1)},
+            .processed_prompt_tokens = 1,
+            .complete = complete,
+        };
+    }
+    [[nodiscard]] rt::PrefillStepResult advance_prefill_lane(std::uint32_t) { return {}; }
+    void resolve_prefill_lane(std::uint32_t, bool terminal) { if (terminal) { lane_active = false; } }
+
+    template <class... Masks>
+    [[nodiscard]] rt::BatchedGeneratedRound decode_batch(std::span<const std::uint32_t> lanes,
+                                                         std::span<const rt::RoundBudget>, Masks... masks) {
+        received_mask = sizeof...(masks) != 0;
+        batch_.clear();
+        for (const std::uint32_t lane : lanes) {
+            (void)lane;
+            batch_.push_back(received_mask ? kGrammarAllowed : kGrammarDisallowed);
+        }
+        last_sampled_token = batch_.empty() ? kGrammarDisallowed : batch_.front();
+        return rt::BatchedGeneratedRound{.tokens = std::span<const ninfer::TokenId>(batch_),
+                                         .row_counts = {},
+                                         .row_stride = 1};
+    }
+
+    [[nodiscard]] rt::MixedBatchResult decode_mixed_batch(std::span<const std::uint32_t> lanes,
+                                                          std::span<const rt::RoundBudget>,
+                                                          std::uint32_t owner_lane,
+                                                          std::span<const rt::GrammarMask> grammar_masks) {
+        if (!mixed_enabled) { throw std::logic_error("no mixed unit"); }
+        ++mixed_units;
+        mixed_decode_rows = lanes.size();
+        mixed_owner_lane  = owner_lane;
+        // Per-lane grammar masks must reach the mixed unit before sampling, one row per decode lane.
+        mixed_mask_rows        = grammar_masks.size();
+        mixed_masks_per_lane   = grammar_masks.size() == lanes.size();
+        mixed_mask_allows_token = false;
+        mixed_mask_active      = false;
+        for (const rt::GrammarMask& mask : grammar_masks) {
+            mixed_mask_active = mixed_mask_active || mask.active();
+            mixed_mask_allows_token = mixed_mask_allows_token || mask.allows(kGrammarAllowed);
+        }
+        // The fake deliberately samples a disallowed token when no per-lane mask reaches it; a
+        // correct executor supplies the allowed mask before sampling.
+        const ninfer::TokenId decode_token =
+            (mixed_masks_per_lane && mixed_mask_allows_token) ? kGrammarAllowed : kGrammarDisallowed;
+        mixed_decode_tokens.assign(lanes.size(), decode_token);
+        mixed_owner_token = kGrammarAllowed;
+        return rt::MixedBatchResult{
+            .decode = rt::BatchedGeneratedRound{.tokens = std::span<const ninfer::TokenId>(mixed_decode_tokens),
+                                                .row_counts = {},
+                                                .row_stride = 1},
+            .owner = rt::PrefillStepResult{
+                .summary = rt::BeginSummary{.prompt_tokens = 1,
+                                            .reused_prompt_tokens = 0,
+                                            .prefix_reuse_path = ninfer::PrefixReusePath::FullReset},
+                .round = rt::GeneratedRound{.tokens = std::span<const ninfer::TokenId>(&mixed_owner_token, 1)},
+                .processed_prompt_tokens = 1,
+                .complete = true,
+            },
+        };
+    }
+    [[nodiscard]] bool supports_mixed_unit() const noexcept { return mixed_enabled; }
+
+    void resolve_pending_batch(std::span<const std::uint32_t> lanes, std::span<const std::uint32_t>,
+                               std::span<const std::uint8_t>, std::span<const std::uint8_t>) {
+        ++model_commits;
+        (void)lanes;
+        lane_active = false;
+    }
+    void discard_pending_batch(std::span<const std::uint32_t> lanes) noexcept {
+        ++model_discards;
+        (void)lanes;
+        lane_active = false;
+    }
+    void abort_lane(std::uint32_t) noexcept { lane_active = false; }
+    [[nodiscard]] bool has_retained_lane(std::uint32_t) const noexcept { return false; }
+    void evict_retained_lane(std::uint32_t) noexcept {}
+    [[nodiscard]] ninfer::GenerationTimings generation_timings_lane(std::uint32_t) const noexcept { return {}; }
+    [[nodiscard]] ninfer::SpeculativeStats speculative_stats_lane(std::uint32_t) const noexcept { return {}; }
+    [[nodiscard]] ninfer::MemorySummary memory_summary() const noexcept { return {}; }
+    void reset_memory_peaks() noexcept {}
+    [[nodiscard]] ninfer::PrefixProbe prefix_probe(std::span<const std::uint64_t>) const { return {}; }
+    [[nodiscard]] ninfer::CapacitySnapshot capacity_snapshot() const noexcept { return {}; }
+    [[nodiscard]] std::span<const std::uint16_t> last_round_logits_bf16() const noexcept { return {}; }
+    void enable_logits_capture(bool) noexcept {}
+
+    bool lane_active = false;
+    // Mixed-unit staging (L2): pretend the target planned a mixed frame; `partial_prefill_owner`
+    // is a lane whose first prefill chunk stays incomplete so it can own a staged mixed round.
+    bool mixed_enabled = false;
+    std::uint32_t partial_prefill_owner = UINT32_MAX;
+    int mixed_units = 0;
+    std::size_t mixed_decode_rows = 0;
+    std::uint32_t mixed_owner_lane = UINT32_MAX;
+    std::size_t mixed_mask_rows = 0;
+    bool mixed_masks_per_lane = false;
+    bool mixed_mask_active = false;
+    bool mixed_mask_allows_token = false;
+    ninfer::TokenId mixed_owner_token = kGrammarAllowed;
+    std::vector<ninfer::TokenId> mixed_decode_tokens;
+    bool received_mask = false;
+    ninfer::TokenId last_sampled_token = kGrammarDisallowed;
+    int model_commits = 0;
+    int model_discards = 0;
+    std::vector<ninfer::TokenId> batch_;
+};
+
+class GrammarFrontend {
+public:
+    explicit GrammarFrontend(q36::Frontend frontend) : frontend_(std::move(frontend)) {}
+    [[nodiscard]] q36::PreparedPrompt prepare_tokens(std::vector<ninfer::TokenId> tokens, bool = true) const {
+        return frontend_.prepare_tokens(std::move(tokens));
+    }
+    [[nodiscard]] GrammarOutputSession make_output_session(const q36::PreparedPrompt&, const ninfer::StopPolicy&,
+                                                           const ninfer::OutputOptions&, const ninfer::ToolChoice&,
+                                                           const ninfer::OutputConstraint&) const {
+        GrammarOutputSession session;
+        session.output_limit_after = output_limit_after;
+        return session;
+    }
+
+    std::size_t output_limit_after = 2;
+
+private:
+    q36::Frontend frontend_;
+};
+
+struct GrammarLoaded {
+    GrammarFrontend frontend;
+};
+
+struct GrammarPackage {
+    using Program = GrammarProgram;
+    using RequestBasePlan = GrammarPlan;
+    using RequestPlan = GrammarPlan;
+    using PreparedPrompt = q36::PreparedPrompt;
+    using OutputSession = GrammarOutputSession;
+};
+
+struct GrammarInstance {
+    using Package = GrammarPackage;
+    std::shared_ptr<GrammarLoaded> loaded;
+    std::unique_ptr<GrammarProgram> program;
+    ScriptedRequestMemory request_memory;
+    rt::KvCapacityResolution kv_capacity_resolution;
+};
+
+void test_grammar_masks_applied_before_sampling_and_accepted_prefix_commit(const q36::Frontend& frontend,
+                                                                           const ninfer::DeviceContext& device) {
+    GrammarInstance instance{.loaded = std::make_shared<GrammarLoaded>(GrammarLoaded{GrammarFrontend(frontend)}),
+                             .program = std::make_unique<GrammarProgram>(),
+                             .request_memory = {},
+                             .kv_capacity_resolution = {}};
+    GrammarProgram& program = *instance.program;
+    rt::ConcurrentExecutor<GrammarInstance> executor(instance, executor_options(), device);
+
+    rt::ResolvedRequestOptions options;
+    options.execution.requested_output_tokens = 2;
+    auto prompt = instance.loaded->frontend.prepare_tokens({0});
+    const ninfer::PromptSummary summary = prompt.summary();
+    ninfer::GenerationResult result;
+    bool ok = false;
+    try {
+        result = executor.submit(std::move(prompt), summary, 0.0, options).wait(nullptr, ninfer::CancellationView{});
+        ok = true;
+    } catch (const std::exception& error) {
+        ++failures;
+        std::cerr << "FAIL: grammar transaction request failed: " << error.what() << '\n';
+    }
+
+    expect(ok, "grammar-masked request did not complete");
+    expect(program.received_mask, "grammar mask was not passed to Program::decode_batch before sampling");
+    expect(program.last_sampled_token == kGrammarAllowed, "actual sampled token was not from the allowed mask");
+    expect(program.model_commits >= 1, "model commit did not happen after output preview");
+    expect(result.generated_token_ids.size() == 2, "accepted_prefix was not committed exactly once");
+}
+
+// Task: grammar token masks must also reach Program::decode_mixed_batch before sampling in an L2
+// mixed unit. `grammar_mask_for` produces one per-lane mask for every decode-ready lane; the
+// executor passes `grammar_masks` sized to the decode membership. With no grammar, masks are
+// inactive and mixed execution is unchanged.
+void test_mixed_unit_passes_per_lane_grammar_masks_before_sampling(const q36::Frontend& frontend,
+                                                                   const ninfer::DeviceContext& device) {
+    GrammarFrontend grammar_frontend(frontend);
+    grammar_frontend.output_limit_after = 4; // finish exactly at the requested output budget
+    GrammarInstance instance{.loaded = std::make_shared<GrammarLoaded>(GrammarLoaded{std::move(grammar_frontend)}),
+                             .program = std::make_unique<GrammarProgram>(),
+                             .request_memory = {},
+                             .kv_capacity_resolution = {}};
+    GrammarProgram& program = *instance.program;
+    // A target that planned a mixed frame; `partial_prefill_owner` lane stages a prefill owner.
+    program.mixed_enabled = true;
+    program.partial_prefill_owner = 1;
+    rt::ConcurrentExecutor<GrammarInstance> executor(instance, executor_options(2), device);
+
+    rt::ResolvedRequestOptions options;
+    options.execution.requested_output_tokens = 4;
+    auto prompt_a = instance.loaded->frontend.prepare_tokens({0});
+    const ninfer::PromptSummary summary_a = prompt_a.summary();
+    auto first = executor.submit(std::move(prompt_a), summary_a, 0.0, options);
+    auto prompt_b = instance.loaded->frontend.prepare_tokens({0});
+    const ninfer::PromptSummary summary_b = prompt_b.summary();
+    auto second = executor.submit(std::move(prompt_b), summary_b, 0.0, options);
+
+    try { (void)first.wait(nullptr, ninfer::CancellationView{}); } catch (const std::exception&) {}
+    try { (void)second.wait(nullptr, ninfer::CancellationView{}); } catch (const std::exception&) {}
+
+    expect(program.mixed_units >= 1, "executor did not run a mixed unit");
+    if (program.mixed_units >= 1) {
+        expect(program.mixed_mask_rows == program.mixed_decode_rows,
+               "grammar_masks was not sized to the decode membership");
+        expect(program.mixed_masks_per_lane, "grammar masks are not one per decode lane");
+        expect(program.mixed_mask_active, "constrained lane mask reached decode_mixed_batch inactive");
+        expect(program.mixed_mask_allows_token, "grammar mask did not reach decode_mixed_batch before sampling");
+    }
+}
+
+void test_qwen3_6_tool_call_generation_result(const q36::Frontend& frontend,
+                                              const ninfer::DeviceContext& device) {
+    ScriptedInstance instance{.loaded  = std::make_shared<ScriptedLoaded>(ScriptedLoaded{frontend}),
+                              .program = std::make_unique<ScriptedProgram>(1),
+                              .request_memory         = {},
+                              .kv_capacity_resolution = {}};
+    instance.program->push_script(GenerationScript{.tokens = {40}});
+    Executor executor(instance, executor_options(), device);
+
+    const std::string tool_json =
+        R"({"type":"function","function":{"name":"f","description":"test","parameters":{"type":"object","properties":{}}}})";
+    auto prompt = frontend.prepare_tokens({0}, true, {tool_json});
+    const ninfer::PromptSummary summary = prompt.summary();
+    rt::ResolvedRequestOptions options;
+    options.execution.requested_output_tokens = 1;
+    options.tool_choice.mode                  = ninfer::ToolChoiceMode::Auto;
+    options.constraint                        = ninfer::OutputConstraint::tool_call();
+
+    ninfer::GenerationResult result;
+    bool ok = false;
+    try {
+        result = executor.submit(std::move(prompt), summary, 0.0, options)
+                     .wait(nullptr, ninfer::CancellationView{});
+        ok = true;
+    } catch (const std::exception& error) {
+        ++failures;
+        std::cerr << "FAIL: qwen3_6 tool-call request failed: " << error.what() << '\n';
+    }
+
+    expect(ok, "qwen3_6 tool-call request did not complete");
+    expect(result.tool_calls.size() == 1, "qwen3_6 GenerationResult.tool_calls is not populated");
+    if (result.tool_calls.size() == 1) {
+        expect(result.tool_calls.front().name == "f", "qwen3_6 GenerationResult tool name is wrong");
+        expect(result.tool_calls.front().arguments_json == "{}",
+               "qwen3_6 GenerationResult tool arguments are wrong");
+        expect(result.tool_calls.front().status == ninfer::ToolCallStatus::Complete,
+               "qwen3_6 GenerationResult tool call is not complete");
+    }
+    expect(result.content.find("<tool_call>") == std::string::npos,
+           "qwen3_6 raw <tool_call> markup leaked into GenerationResult.content");
+}
+
 } // namespace
 
 int main() {
@@ -789,5 +1154,8 @@ int main() {
     test_request_scope_failure_is_isolated(frontend, device, false);
     test_engine_scope_failure_still_fails_all(frontend, device);
     test_protected_head_blocked_by_cache_residency(frontend, device);
+    test_grammar_masks_applied_before_sampling_and_accepted_prefix_commit(frontend, device);
+    test_mixed_unit_passes_per_lane_grammar_masks_before_sampling(frontend, device);
+    test_qwen3_6_tool_call_generation_result(frontend, device);
     return failures == 0 ? 0 : 1;
 }

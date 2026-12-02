@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <span>
+#include <vector>
 
 namespace ninfer::runtime {
 
@@ -31,6 +32,9 @@ struct ResolvedRequestOptions {
     ResolvedExecutionOptions execution;
     StopPolicy stop;
     OutputOptions output;
+    // Strict tool contract selection + output constraint, passed to `make_output_session`.
+    ninfer::ToolChoice tool_choice;
+    ninfer::OutputConstraint constraint;
 };
 
 struct OutputDecision {
@@ -38,6 +42,21 @@ struct OutputDecision {
     FinishReason finish_reason    = FinishReason::None;
 
     [[nodiscard]] bool finished() const noexcept { return finish_reason != FinishReason::None; }
+};
+
+// One row's grammar token mask for a single sampling position. `mask_words` is `(vocab + 31) / 32`;
+// `words` holds `mask_words` uint32 entries, little-endian bit `token_id`. Inactive rows are
+// unconstrained. `GrammarSession::masks` may write temporary lookahead rows separately; this
+// committed-row mask carries no speculative-draft mutation.
+struct GrammarMask {
+    std::size_t mask_words = 0;
+    std::vector<std::uint32_t> words;
+
+    [[nodiscard]] bool active() const noexcept { return mask_words != 0; }
+    [[nodiscard]] bool allows(std::uint32_t token) const noexcept {
+        const std::size_t index = token / 32U;
+        return index < words.size() && (words[index] & (1U << (token % 32U))) != 0U;
+    }
 };
 
 // Complete request-lifetime ownership in the three independently exhausted admission domains.

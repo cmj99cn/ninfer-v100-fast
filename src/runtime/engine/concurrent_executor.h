@@ -29,7 +29,9 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace ninfer::runtime {
@@ -160,7 +162,9 @@ public:
         std::shared_ptr<Request> request;
         try {
             auto output = instance_.loaded->frontend.make_output_session(prompt, options.stop,
-                                                                         options.output);
+                                                                         options.output,
+                                                                         options.tool_choice,
+                                                                         options.constraint);
             request = std::make_shared<Request>(request_id, std::move(prompt), std::move(output),
                                                 prompt_summary, prepare_seconds, std::move(options),
                                                 pending_deadline, submitted);
@@ -336,7 +340,7 @@ private:
         } guard{this, request};
 
         std::exception_ptr caller_error;
-        std::vector<OutputDelta> events;
+        std::vector<OutputEvent> events;
         for (;;) {
             events.clear();
             bool done = false;
@@ -350,7 +354,7 @@ private:
 
             if (caller_error == nullptr && sink != nullptr) {
                 try {
-                    for (OutputDelta& event : events) { sink->publish(std::move(event)); }
+                    for (OutputEvent& event : events) { sink->publish(std::move(event)); }
                 } catch (...) {
                     caller_error = std::current_exception();
                     request->cancelled.store(true, std::memory_order_release);
@@ -416,7 +420,7 @@ private:
 
         std::mutex mutex;
         std::condition_variable cv;
-        std::vector<OutputDelta> events;
+        std::vector<OutputEvent> events;
         GenerationResult result;
         std::exception_ptr error;
         bool done              = false;
@@ -465,14 +469,44 @@ private:
         if (output.empty()) { return; }
         {
             std::lock_guard lock(request->mutex);
-            for (OutputDelta& delta : output) {
-                std::string& full = delta.channel == OutputChannel::Reasoning ? request->reasoning
-                                                                              : request->content;
-                full += delta.text;
-                request->events.push_back(std::move(delta));
+            if constexpr (requires { output.events(); }) {
+                for (auto& event : output.events()) {
+                    append_one_output_event(request, std::move(event));
+                }
+            } else {
+                for (auto& event : output) { append_one_output_event(request, std::move(event)); }
             }
         }
         request->cv.notify_one();
+    }
+
+    void append_one_output_event(const std::shared_ptr<Request>& request, OutputEvent event) {
+        // Channel text accumulates into result content/reasoning; structured tool events are
+        // published verbatim and never affect the text accumulation.
+        if (const OutputDelta* delta = output_event_delta(event); delta != nullptr) {
+            std::string& full =
+                delta->channel == OutputChannel::Reasoning ? request->reasoning : request->content;
+            full += delta->text;
+        }
+        request->events.push_back(std::move(event));
+    }
+
+    template <class Event>
+    static const OutputDelta* output_event_delta(const Event& event) noexcept {
+        if constexpr (std::is_same_v<std::decay_t<Event>, OutputDelta>) {
+            return &event;
+        } else {
+            return std::get_if<OutputDelta>(&event);
+        }
+    }
+
+    template <class Event>
+    static OutputEvent output_event_move(Event&& event) {
+        if constexpr (std::is_same_v<std::decay_t<Event>, OutputDelta>) {
+            return OutputEvent(std::forward<Event>(event));
+        } else {
+            return std::forward<Event>(event);
+        }
     }
 
     void release_reserved_capacity() noexcept {
@@ -577,6 +611,9 @@ private:
         result.reasoning               = std::move(request->reasoning);
         result.reasoning_tokens        = request->output.reasoning_tokens();
         result.finish_reason           = reason;
+        // Collect structured model-origin tool calls from the core output session; serve consumes
+        // `result.tool_calls` and never rescans `content`. `take_tool_calls` drains them.
+        result.tool_calls              = request->output.take_tool_calls();
         result.timings.prepare_seconds = request->prepare_seconds;
         if (request->begin) {
             result.reused_prompt_tokens  = request->begin->reused_prompt_tokens;
@@ -638,15 +675,21 @@ private:
             fail_request_scope(request, lane, std::current_exception());
             return true;
         }
-        request->generated.push_back(token);
-        instance_.program->resolve_prefill_lane(lane, decision.finished());
         try {
-            request->budget->commit(1);
+            // `preview -> model commit -> output commit -> append`.
+            instance_.program->resolve_prefill_lane(lane, decision.finished());
+        } catch (...) {
+            fail_request_scope(request, lane, std::current_exception());
+            return true;
+        }
+        request->generated.push_back(token);
+        try {
             auto published = request->output.commit_preview();
+            request->budget->commit(1);
             if (!request->first_token) { request->first_token = Clock::now(); }
             append_output(request, std::move(published));
         } catch (...) {
-            // Request scope: publication of ONE request's own text and budget.
+            // Request scope: publication of ONE request's own text and budget; no retraction.
             fail_request_scope(request, lane, std::current_exception());
             return true;
         }
@@ -668,6 +711,11 @@ private:
     // The caller must not touch this request or lane again except to drop the slot.
     void fail_request_scope(const std::shared_ptr<Request>& request, std::uint32_t lane,
                             std::exception_ptr error) {
+        // Output failure is request-local. Discard output + grammar tentative state, tear down the
+        // model lane, and never retract events already appended/published.
+        if constexpr (requires(OutputSession& output) { output.discard_preview(); }) {
+            request->output.discard_preview();
+        }
         instance_.program->abort_lane(lane);
         if (prefill_lane_ && *prefill_lane_ == lane) {
             instance_.request_memory.deactivate();
@@ -834,7 +882,15 @@ private:
         if (request == nullptr || request->decode_ready) {
             throw std::logic_error("staged prefill lane has invalid request state");
         }
-        const PrefillStepResult step  = instance_.program->advance_prefill_lane(lane);
+        PrefillStepResult step;
+        GrammarMask grammar_mask = grammar_mask_for(request);
+        if constexpr (requires(Program& program, std::uint32_t lane_value, GrammarMask mask_value) {
+                          program.advance_prefill_lane(lane_value, mask_value);
+                      }) {
+            step = instance_.program->advance_prefill_lane(lane, std::move(grammar_mask));
+        } else {
+            step = instance_.program->advance_prefill_lane(lane);
+        }
         const bool cancel_at_boundary = request->cancelled.load(std::memory_order_acquire);
         resolve_prefill_step(request, step, cancel_at_boundary);
         publish_runtime_stats();
@@ -999,8 +1055,20 @@ private:
             }
             publish_runtime_stats();
             target_started                = true;
-            const PrefillStepResult first = instance_.program->start_prefill_lane(
-                lane, std::move(request->prompt), std::move(selected_plan), transient);
+            GrammarMask prefill_mask = grammar_mask_for(request);
+            PrefillStepResult first;
+            if constexpr (requires(Program& program, PreparedPrompt&& prompt_value, Plan&& plan_value,
+                                   TransientRegion transient_value, GrammarMask mask_value) {
+                              program.start_prefill_lane(lane, std::move(prompt_value), std::move(plan_value),
+                                                         transient_value, mask_value);
+                          }) {
+                first = instance_.program->start_prefill_lane(lane, std::move(request->prompt),
+                                                              std::move(selected_plan), transient,
+                                                              std::move(prefill_mask));
+            } else {
+                first = instance_.program->start_prefill_lane(lane, std::move(request->prompt),
+                                                              std::move(selected_plan), transient);
+            }
             if (!first.complete && (!prefill_lane_ || *prefill_lane_ != lane)) {
                 throw std::logic_error("partial prefill did not retain its execution owner");
             }
@@ -1216,6 +1284,11 @@ private:
                 accepted[row]       = decision.accepted_tokens;
                 terminal[row]       = decision.finished() ? 1 : 0;
                 finish_reasons[row] = decision.finish_reason;
+                if constexpr (requires(OutputSession& output) { output.output_error(); }) {
+                    if (auto output_error = request->output.output_error(); output_error.has_value()) {
+                        throw ninfer::OutputError(*output_error);
+                    }
+                }
             } catch (...) {
                 // Resolved exactly like a cancelled row -- accepted 0 with the cancelled flag set,
                 // which is the membership resolve_pending_batch routes to clear_lane. `terminal`
@@ -1225,13 +1298,38 @@ private:
                 accepted[row]       = 0;
                 finish_reasons[row] = FinishReason::None;
                 cancelled[row]      = 1;
+                if constexpr (requires(OutputSession& output) { output.discard_preview(); }) {
+                    request->output.discard_preview();
+                }
             }
         }
 
-        instance_.program->resolve_pending_batch(
-            lanes, std::span<const std::uint32_t>(accepted.data(), lanes.size()),
-            std::span<const std::uint8_t>(terminal.data(), lanes.size()),
-            std::span<const std::uint8_t>(cancelled.data(), lanes.size()));
+        try {
+            // `preview -> model commit -> output commit -> append`. Model commit is shared per
+            // round; output preview has not yet been committed.
+            instance_.program->resolve_pending_batch(
+                lanes, std::span<const std::uint32_t>(accepted.data(), lanes.size()),
+                std::span<const std::uint8_t>(terminal.data(), lanes.size()),
+                std::span<const std::uint8_t>(cancelled.data(), lanes.size()));
+        } catch (...) {
+            // A failed model commit discards output preview + tentative grammar and discards model;
+            // it is NOT conflated with output discard alone.
+            for (const std::uint32_t lane : lanes) {
+                const auto& request = slots_[lane];
+                if (request == nullptr) { continue; }
+                if constexpr (requires(OutputSession& output) { output.discard_preview(); }) {
+                    request->output.discard_preview();
+                }
+            }
+            if constexpr (requires(Program& program, std::span<const std::uint32_t> lane_span) {
+                              program.discard_pending_batch(lane_span);
+                          }) {
+                instance_.program->discard_pending_batch(lanes);
+            } else {
+                for (const std::uint32_t lane : lanes) { instance_.program->abort_lane(lane); }
+            }
+            throw;
+        }
 
         for (std::size_t row = 0; row < lanes.size(); ++row) {
             const std::uint32_t lane = lanes[row];
@@ -1257,9 +1355,9 @@ private:
                         row * round.row_stride, static_cast<std::size_t>(accepted[row]));
                     request->generated.insert(request->generated.end(), row_tokens.begin(),
                                               row_tokens.end());
-                    request->budget->commit(accepted[row]);
                 }
                 auto published = request->output.commit_preview();
+                if (!cancelled[row]) { request->budget->commit(accepted[row]); }
                 if (!request->first_token && accepted[row] != 0) {
                     request->first_token = Clock::now();
                 }
@@ -1283,10 +1381,45 @@ private:
         publish_runtime_stats();
     }
 
+    [[nodiscard]] GrammarMask grammar_mask_for(const std::shared_ptr<Request>& request) {
+        GrammarMask mask;
+        if constexpr (requires(OutputSession& output, std::span<const TokenId> drafts,
+                               std::span<std::uint32_t> words) {
+                          output.constrained();
+                          output.grammar_mask_words();
+                          output.grammar_masks(drafts, words);
+                      }) {
+            if (request->output.constrained()) {
+                mask.mask_words = request->output.grammar_mask_words();
+                mask.words.assign(mask.mask_words, 0U);
+                if (mask.mask_words != 0) {
+                    (void)request->output.grammar_masks(std::span<const TokenId>{},
+                                                        std::span<std::uint32_t>(mask.words));
+                }
+            }
+        }
+        return mask;
+    }
+
     void run_decode_round(const RoundMembership& membership) {
         const std::span<const std::uint32_t> lanes = membership.lane_span();
-        const BatchedGeneratedRound round =
-            instance_.program->decode_batch(lanes, membership.budget_span());
+        // Grammar masks are produced before sampling; `GrammarSession::masks` temporary lookahead
+        // rolls back and does not mutate grammar. Only accepted_prefix is accepted in `preview`.
+        std::vector<GrammarMask> grammar_masks(lanes.size());
+        for (std::size_t row = 0; row < lanes.size(); ++row) {
+            grammar_masks[row] = grammar_mask_for(slots_[lanes[row]]);
+        }
+        BatchedGeneratedRound round;
+        if constexpr (requires(Program& program, std::span<const std::uint32_t> lane_span,
+                               std::span<const RoundBudget> budget_span,
+                               std::span<const GrammarMask> mask_span) {
+                          program.decode_batch(lane_span, budget_span, mask_span);
+                      }) {
+            round = instance_.program->decode_batch(lanes, membership.budget_span(),
+                                                    std::span<const GrammarMask>(grammar_masks));
+        } else {
+            round = instance_.program->decode_batch(lanes, membership.budget_span());
+        }
         resolve_decode_batch(lanes, round);
     }
 
@@ -1303,8 +1436,15 @@ private:
                          membership.size);
         }
         const std::span<const std::uint32_t> lanes = membership.lane_span();
-        const runtime::MixedBatchResult result =
-            instance_.program->decode_mixed_batch(lanes, membership.budget_span(), owner_lane);
+        // Grammar masks are produced before sampling; `GrammarSession::masks` temporary lookahead
+        // rolls back and does not mutate grammar. Only accepted_prefix is accepted in `preview`.
+        // One per-lane mask for every decode-ready lane; inactive masks leave rows unconstrained.
+        std::vector<GrammarMask> grammar_masks(lanes.size());
+        for (std::size_t row = 0; row < lanes.size(); ++row) {
+            grammar_masks[row] = grammar_mask_for(slots_[lanes[row]]);
+        }
+        const runtime::MixedBatchResult result = instance_.program->decode_mixed_batch(
+            lanes, membership.budget_span(), owner_lane, std::span<const GrammarMask>(grammar_masks));
         resolve_decode_batch(lanes, result.decode);
         const std::shared_ptr<Request> request = slots_[owner_lane];
         const bool cancel_at_boundary = request->cancelled.load(std::memory_order_acquire);

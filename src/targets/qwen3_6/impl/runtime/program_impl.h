@@ -3768,7 +3768,14 @@ ProgramImplCore::decode_ordinary_batch(std::span<const std::uint32_t> lanes,
 runtime::MixedBatchResult
 ProgramImplCore::decode_mixed_batch(std::span<const std::uint32_t> lanes,
                                     std::span<const runtime::RoundBudget> budgets,
-                                    std::uint32_t owner_lane) {
+                                    std::uint32_t owner_lane,
+                                    std::span<const runtime::GrammarMask> grammar_masks) {
+    // Per-lane grammar masks are accepted at the contract boundary. qwen3_6's output session
+    // exposes no grammar-constrained surface, so `grammar_mask_for` yields inactive masks and
+    // scheduling and sampling are unchanged; a sized-to-membership mask list is still validated.
+    if (!grammar_masks.empty() && grammar_masks.size() != lanes.size()) {
+        throw std::invalid_argument("mixed unit grammar mask rows differ from decode membership");
+    }
     if (speculative_backend == SpeculativeBackend::Mtp) {
         return decode_mixed_mtp_batch(lanes, budgets, owner_lane);
     }

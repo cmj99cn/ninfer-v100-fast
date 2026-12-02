@@ -701,6 +701,9 @@ ninfer_add_test(ninfer_anthropic_schema_test
 ninfer_add_test(ninfer_tool_call_parser_test
   SOURCES test_tool_call_parser.cpp
   LIBRARIES ninfer_serve)
+ninfer_add_test(ninfer_qwen_tool_call_grammar_test
+  SOURCES test_qwen_tool_call_grammar.cpp
+  LIBRARIES ninfer_qwen_frontend)
 ninfer_add_test(ninfer_serve_options_test
   SOURCES test_serve_options.cpp
   LIBRARIES ninfer_serve)
@@ -783,6 +786,10 @@ ninfer_add_op_test(ninfer_rope_yarn_test
 # shared skip code when fewer are visible.
 ninfer_add_op_test(ninfer_allreduce_test
   SOURCES ops/test_allreduce.cpp
+  LIBRARIES ninfer_ops)
+
+ninfer_add_op_test(ninfer_tp_peer_access_test
+  SOURCES ops/test_tp_peer_access.cpp
   LIBRARIES ninfer_ops)
 
 # Multi-device CUDA-graph capture/replay parity: one graph forked across every peer stream. Same

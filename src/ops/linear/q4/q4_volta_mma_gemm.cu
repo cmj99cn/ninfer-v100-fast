@@ -17,14 +17,18 @@ namespace {
 using S = Q4VoltaMmaSchedule;
 
 // Narrowing writes through out's real column stride, which need not equal n.
-__global__ void q4_volta_mma_narrow_strided_kernel(const float* __restrict__ partial,
+__global__ void q4_volta_mma_reduce_strided_kernel(const float* __restrict__ partial,
                                                    __nv_bfloat16* __restrict__ out, int n, int t,
-                                                   int out_ld) {
+                                                   int out_ld, int splits) {
     const std::int64_t i = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= static_cast<std::int64_t>(n) * t) { return; }
+    float sum = 0.0F;
+    for (int split = 0; split < splits; ++split) {
+        sum += partial[static_cast<std::int64_t>(split) * n * t + i];
+    }
     const int col = static_cast<int>(i / n);
     const int row = static_cast<int>(i % n);
-    out[static_cast<std::int64_t>(col) * out_ld + row] = __float2bfloat16(partial[i]);
+    out[static_cast<std::int64_t>(col) * out_ld + row] = __float2bfloat16(sum);
 }
 
 } // namespace
@@ -37,8 +41,10 @@ int q4_volta_mma_splits(std::int32_t n, std::int32_t k, std::int32_t t) noexcept
 
 std::size_t q4_volta_mma_workspace_bytes(std::int32_t n, std::int32_t k,
                                          std::int32_t t) noexcept {
-    if (q4_volta_mma_splits(n, k, t) == 1) { return 0; }
-    return static_cast<std::size_t>(n) * static_cast<std::size_t>(t) * sizeof(float);
+    const int splits = q4_volta_mma_splits(n, k, t);
+    if (splits == 1) { return 0; }
+    return static_cast<std::size_t>(splits) * static_cast<std::size_t>(n) *
+           static_cast<std::size_t>(t) * sizeof(float);
 }
 
 bool q4_volta_mma_supported(std::int32_t n, std::int32_t k, std::int32_t t) noexcept {
@@ -90,9 +96,6 @@ void launch_q4_volta_mma(const Tensor& x, const Weight& w, Tensor& out, Workspac
     const DeviceSpan buf = ws.alloc_bytes(q4_volta_mma_workspace_bytes(n, k, t));
     auto* partial        = static_cast<float*>(buf.data);
 
-    // Partials are accumulated with atomicAdd, so the buffer has to start at zero.
-    CUDA_CHECK(cudaMemsetAsync(partial, 0, q4_volta_mma_workspace_bytes(n, k, t), stream));
-
     q4_volta_mma_gemm_kernel<false><<<grid, S::kThreads, 0, stream>>>(
         codes, scales, static_cast<const __nv_bfloat16*>(x.data), partial, out_data, out_ld, n, k,
         t, padded_groups, splits);
@@ -100,9 +103,9 @@ void launch_q4_volta_mma(const Tensor& x, const Weight& w, Tensor& out, Workspac
 
     const std::int64_t count = static_cast<std::int64_t>(n) * t;
     constexpr int kNarrowThreads = 256;
-    q4_volta_mma_narrow_strided_kernel<<<
+    q4_volta_mma_reduce_strided_kernel<<<
         static_cast<unsigned>((count + kNarrowThreads - 1) / kNarrowThreads), kNarrowThreads, 0,
-        stream>>>(partial, out_data, n, t, out_ld);
+        stream>>>(partial, out_data, n, t, out_ld, splits);
     CUDA_CHECK(cudaGetLastError());
 }
 

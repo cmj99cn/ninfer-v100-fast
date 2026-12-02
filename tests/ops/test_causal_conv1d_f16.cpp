@@ -80,15 +80,20 @@ int run_case(int C, int T, std::uint32_t seed, DType weight_dtype, bool separate
     std::vector<float> state(sf);
     for (int t = 0; t < T; ++t) {
         for (int c = 0; c < C; ++c) {
-            const float x0 = t >= 3 ? xf[static_cast<std::size_t>(t - 3) * C + c] : state[c];
-            const float x1 = t >= 2 ? xf[static_cast<std::size_t>(t - 2) * C + c] : state[C + c];
-            const float x2 = t >= 1 ? xf[static_cast<std::size_t>(t - 1) * C + c] : state[2 * C + c];
+            const float x0 = state[c];
+            const float x1 = state[C + c];
+            const float x2 = state[2 * C + c];
             const float x3 = xf[static_cast<std::size_t>(t) * C + c];
             const float a = x0 * load_weight(w[c], weight_dtype) +
                             x1 * load_weight(w[C + c], weight_dtype) +
                             x2 * load_weight(w[2 * C + c], weight_dtype) +
                             x3 * load_weight(w[3 * C + c], weight_dtype);
             oracle_out[static_cast<std::size_t>(t) * C + c] = a / (1.0f + std::exp(-a));
+        }
+        for (int c = 0; c < C; ++c) {
+            state[c] = state[C + c];
+            state[C + c] = state[2 * C + c];
+            state[2 * C + c] = xf[static_cast<std::size_t>(t) * C + c];
         }
     }
     // state_out[s] = concatenated(-3,-2,-1 | 0..T-1)[T+s].

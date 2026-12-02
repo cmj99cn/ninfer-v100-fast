@@ -149,26 +149,29 @@ runtime::AdmissionResources Program<Variant>::admission_cache_residue() const no
 template <>
 runtime::PrefillStepResult Program<Variant>::start_prefill_lane(
     std::uint32_t lane, PreparedPrompt&& prompt, RequestPlan<Variant>&& plan,
-    runtime::TransientRegion transient) {
-    return impl_->start_prefill_lane(lane, std::move(prompt), std::move(plan), std::move(transient));
+    runtime::TransientRegion transient, runtime::GrammarMask grammar_mask) {
+    return impl_->start_prefill_lane(lane, std::move(prompt), std::move(plan), std::move(transient),
+                                     std::move(grammar_mask));
 }
 
 template <>
-runtime::PrefillStepResult Program<Variant>::advance_prefill_lane(std::uint32_t lane) {
-    return impl_->advance_prefill_lane(lane);
+runtime::PrefillStepResult Program<Variant>::advance_prefill_lane(
+    std::uint32_t lane, runtime::GrammarMask grammar_mask) {
+    return impl_->advance_prefill_lane(lane, std::move(grammar_mask));
 }
 
 template <>
 runtime::BatchedGeneratedRound Program<Variant>::decode_batch(
-    std::span<const std::uint32_t> lanes, std::span<const runtime::RoundBudget> budgets) {
-    return impl_->decode_batch(lanes, budgets);
+    std::span<const std::uint32_t> lanes, std::span<const runtime::RoundBudget> budgets,
+    std::span<const runtime::GrammarMask> grammar_masks) {
+    return impl_->decode_batch(lanes, budgets, grammar_masks);
 }
 
 template <>
 runtime::MixedBatchResult Program<Variant>::decode_mixed_batch(
     std::span<const std::uint32_t> lanes, std::span<const runtime::RoundBudget> budgets,
-    std::uint32_t owner_lane) {
-    return impl_->decode_mixed_batch(lanes, budgets, owner_lane);
+    std::uint32_t owner_lane, std::span<const runtime::GrammarMask> grammar_masks) {
+    return impl_->decode_mixed_batch(lanes, budgets, owner_lane, grammar_masks);
 }
 
 template <>
@@ -191,6 +194,11 @@ void Program<Variant>::resolve_pending_batch(
     std::span<const std::uint32_t> lanes, std::span<const std::uint32_t> accepted_tokens,
     std::span<const std::uint8_t> terminal, std::span<const std::uint8_t> cancelled) {
     impl_->resolve_pending_batch(lanes, accepted_tokens, terminal, cancelled);
+}
+
+template <>
+void Program<Variant>::discard_pending_batch(std::span<const std::uint32_t> lanes) noexcept {
+    impl_->discard_pending_batch(lanes);
 }
 
 template <>

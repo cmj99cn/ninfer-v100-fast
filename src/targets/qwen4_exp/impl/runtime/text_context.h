@@ -266,8 +266,8 @@ public:
               const std::array<WorkspaceArena*, kMaximumDevices>& workspaces,
               ExecutionContext& execution, const ops::CollectiveComms& comms);
 
-    TokenId prefill(std::span<const TokenId> tokens);
-    TokenId decode(TokenId token);
+    TokenId prefill(std::span<const TokenId> tokens, const runtime::GrammarMask& grammar_mask = {});
+    TokenId decode(TokenId token, const runtime::GrammarMask& grammar_mask = {});
     std::vector<TokenId> decode_span(std::span<const TokenId> tokens);
 
     void set_residual_sink(int rank, void* data, std::size_t bytes) noexcept;
@@ -312,7 +312,8 @@ public:
 
 private:
     TokenId forward(std::span<const TokenId> tokens,
-                    std::span<std::int32_t> winner_out = {});
+                    std::span<std::int32_t> winner_out = {},
+                    const runtime::GrammarMask& grammar_mask = {});
 
     void run_gdn(std::size_t layer, std::int32_t tokens,
                  const std::array<Tensor, kMaximumDevices>& block_input,

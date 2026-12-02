@@ -547,7 +547,6 @@ MaterializedArtifact materialize(const Reader& reader, const MaterializationPlan
                 end = std::max(end, placement.offset + placement.bytes);
             }
         }
-        end = (end + 255U) / 256U * 256U;
         out.device_arena_[slot]->commit_used(static_cast<std::size_t>(end));
     }
     // Leave the caller on the primary device: the copy loop above walked the device list, and the

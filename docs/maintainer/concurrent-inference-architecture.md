@@ -1099,6 +1099,13 @@ row result
 一次逻辑 transaction。Output event 只有在这些 state 全部 commit 后才能对 response path 可见。一行结束、
 取消或在 speculative mode 中接受较短 prefix，不改变其他行的 commit result。
 
+Output preview 是 tentative：它返回 append-only `OutputEvent`（文本 `OutputDelta`，以及
+`ToolCallStart` / `ToolArgumentsDelta` / `ToolCallEnd`），不直接发布。装订 tool contract 的请求在采样前
+从同一 output session 取 grammar token mask；只有 accepted prefix 才 `accept` grammar。model transaction
+失败时 `discard_preview` 同时回滚 grammar；成功后 `commit_preview` 才 `confirm` grammar 并把事件交给
+publication。`GeneratedToolCall` 只在 `Complete` 时可执行，`Incomplete` 保留原 JSON prefix。serve 只消费
+Engine 的 `tool_calls`，不重新扫描 content 中的 `<tool_call>`。
+
 Speculative backend 的 target GDN 使用 ReplaySSM 时，GPU graph 只读 lane 的 current state 并写
 Program-owned raw records，不推进 committed GDN state。CPU output preview 得到每行最终提交长度后，
 `resolve_pending_batch` 先用原始 `B` 行执行一次 all-layer Fold，再完成必要的 hidden/backend correction，

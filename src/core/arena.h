@@ -3,6 +3,8 @@
 #include "core/dtype.h"
 #include "core/tensor.h"
 
+#include <cuda_runtime_api.h>
+
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
@@ -28,6 +30,7 @@ public:
     DeviceBuffer& operator=(DeviceBuffer&& other) noexcept;
 
     void fill(int byte_value = 0);
+    void fill_async(int byte_value, cudaStream_t stream);
     void copy_from_host(const void* source, std::size_t count, std::size_t byte_offset = 0);
     void copy_to_host(void* destination, std::size_t count, std::size_t byte_offset = 0) const;
 

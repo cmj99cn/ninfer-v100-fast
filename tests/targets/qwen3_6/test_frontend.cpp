@@ -171,7 +171,8 @@ FrontendResources resources(const std::string& chat_template = thinking_toggle_t
          added(248045, "<|im_start|>", true), added(248046, "<|im_end|>", true),
          added(248053, "<|vision_start|>", true), added(248054, "<|vision_end|>", true),
          added(248056, "<|image_pad|>", true), added(248057, "<|video_pad|>", true),
-         added(248068, "<think>"), added(248069, "</think>")});
+         added(248068, "<think>"), added(248069, "</think>"),
+         added(40, "<tool_call>\n<function=f>\n</function>\n</tool_call>")});
     result.tokenizer_json = nlohmann::json{
         {"model",
          {{"type", "BPE"},
@@ -1589,6 +1590,75 @@ int test_many_images_prepare_in_one_parallel_batch() {
                  "one request with 19 distinct images did not complete as a parallel media batch");
 }
 
+int test_qwen3_6_structured_tool_calls(const Frontend& frontend) {
+    const std::string tool_json =
+        R"({"type":"function","function":{"name":"f","description":"test","parameters":{"type":"object","properties":{}}}})";
+    auto prompt = frontend.prepare_tokens({0}, true, {tool_json});
+
+    auto session = frontend.make_output_session(prompt, {}, ninfer::OutputOptions{},
+                                                ninfer::ToolChoice{},
+                                                ninfer::OutputConstraint::tool_call());
+    const auto decision = session.preview(std::array<ninfer::TokenId, 1>{40}, 1,
+                                          ninfer::FinishReason::OutputLimit);
+    int failures = check(decision.accepted_tokens == 1 &&
+                             decision.finish_reason == ninfer::FinishReason::OutputLimit,
+                         "structured tool-call token did not reach output commit");
+    const auto output = session.commit_preview();
+    failures += check(channel_text(output, ninfer::OutputChannel::Content).find("<tool_call>") ==
+                          std::string::npos,
+                      "qwen3_6 leaked raw <tool_call> markup for a declared tool");
+    bool saw_tool_start = false;
+    bool saw_tool_end   = false;
+    for (const ninfer::OutputEvent& event : output.events()) {
+        if (const auto* start = std::get_if<ninfer::ToolCallStart>(&event);
+            start != nullptr && start->name == "f") {
+            saw_tool_start = true;
+        }
+        if (const auto* end = std::get_if<ninfer::ToolCallEnd>(&event);
+            end != nullptr && end->status == ninfer::ToolCallStatus::Complete) {
+            saw_tool_end = true;
+        }
+    }
+    failures += check(saw_tool_start, "qwen3_6 did not emit ToolCallStart OutputEvent");
+    failures += check(saw_tool_end, "qwen3_6 did not emit ToolCallEnd OutputEvent");
+
+    const std::vector<ninfer::GeneratedToolCall> calls = session.take_tool_calls();
+    failures += check(calls.size() == 1, "qwen3_6 did not produce one structured tool call");
+    if (calls.size() == 1) {
+        failures += check(calls.front().name == "f", "qwen3_6 structured tool name is wrong");
+        failures += check(calls.front().arguments_json == "{}",
+                          "qwen3_6 structured tool arguments are wrong");
+        failures += check(calls.front().status == ninfer::ToolCallStatus::Complete,
+                          "qwen3_6 structured tool call is not complete");
+    }
+    failures += check(session.take_tool_calls().empty(),
+                      "qwen3_6 structured tool calls were not drained");
+    return failures;
+}
+
+int test_qwen3_6_raw_true_constructs_no_tool_events(const Frontend& frontend) {
+    const std::string tool_json =
+        R"({"type":"function","function":{"name":"f","description":"test","parameters":{"type":"object","properties":{}}}})";
+    auto prompt = frontend.prepare_tokens({0}, true, {tool_json});
+    auto session = frontend.make_output_session(prompt, {}, ninfer::OutputOptions{.raw = true},
+                                                ninfer::ToolChoice{},
+                                                ninfer::OutputConstraint::tool_call());
+    (void)session.preview(std::array<ninfer::TokenId, 1>{40}, 1, ninfer::FinishReason::OutputLimit);
+    const auto output = session.commit_preview();
+
+    int failures = check(session.take_tool_calls().empty(),
+                         "qwen3_6 raw=true produced structured tool calls");
+    bool saw_tool_event = false;
+    for (const ninfer::OutputEvent& event : output.events()) {
+        if (!std::holds_alternative<ninfer::OutputDelta>(event)) { saw_tool_event = true; }
+    }
+    failures += check(!saw_tool_event, "qwen3_6 raw=true constructed tool events");
+    failures += check(channel_text(output, ninfer::OutputChannel::Content).find("<tool_call>") !=
+                          std::string::npos,
+                      "qwen3_6 raw=true did not pass tool-call text through untouched");
+    return failures;
+}
+
 int test_media_preparation_cancellation() {
     const Frontend frontend = FrontendFactory::create_component(resources());
     ninfer::PreparationControl control{
@@ -1644,6 +1714,8 @@ int main() {
     failures += test_media_cache_runs_independent_misses_in_parallel();
     failures += test_many_images_prepare_in_one_parallel_batch();
     failures += test_media_preparation_cancellation();
+    failures += test_qwen3_6_structured_tool_calls(frontend);
+    failures += test_qwen3_6_raw_true_constructs_no_tool_events(frontend);
     failures += test_disabled_vision();
     return failures == 0 ? 0 : 1;
 }

@@ -52,10 +52,13 @@ private:
     friend class PreparedPromptAccess;
 };
 
+// One round's published output. `OutputDelta` remains available through the existing
+// OutputDelta-only range interface; `events()` exposes the full `OutputEvent` stream, including
+// structured tool-call events. `OutputEvent` order in `events()` matches publication order.
 class PublishedOutput {
 public:
-    using iterator       = std::array<OutputDelta, 2>::iterator;
-    using const_iterator = std::array<OutputDelta, 2>::const_iterator;
+    using iterator       = std::vector<OutputDelta>::iterator;
+    using const_iterator = std::vector<OutputDelta>::const_iterator;
 
     PublishedOutput()                                  = default;
     PublishedOutput(const PublishedOutput&)            = default;
@@ -63,28 +66,32 @@ public:
     PublishedOutput(PublishedOutput&& other) noexcept;
     PublishedOutput& operator=(PublishedOutput&& other) noexcept;
 
-    [[nodiscard]] bool empty() const noexcept { return size_ == 0; }
+    [[nodiscard]] bool empty() const noexcept { return events_.empty(); }
 
-    [[nodiscard]] std::size_t size() const noexcept { return size_; }
+    // Number of channel `OutputDelta`s, not the total `OutputEvent` count.
+    [[nodiscard]] std::size_t size() const noexcept { return values_.size(); }
 
     [[nodiscard]] iterator begin() noexcept { return values_.begin(); }
 
     [[nodiscard]] const_iterator begin() const noexcept { return values_.begin(); }
 
-    [[nodiscard]] iterator end() noexcept { return values_.begin() + size_; }
+    [[nodiscard]] iterator end() noexcept { return values_.end(); }
 
-    [[nodiscard]] const_iterator end() const noexcept { return values_.begin() + size_; }
+    [[nodiscard]] const_iterator end() const noexcept { return values_.end(); }
 
-    [[nodiscard]] OutputDelta& back() noexcept { return values_[size_ - 1]; }
+    [[nodiscard]] OutputDelta& back() noexcept { return values_.back(); }
 
-    [[nodiscard]] const OutputDelta& back() const noexcept { return values_[size_ - 1]; }
+    [[nodiscard]] const OutputDelta& back() const noexcept { return values_.back(); }
+
+    [[nodiscard]] const std::vector<ninfer::OutputEvent>& events() const noexcept { return events_; }
 
     void clear() noexcept;
     void push_back(OutputDelta value);
+    void push_event(ninfer::OutputEvent event);
 
 private:
-    std::array<OutputDelta, 2> values_{};
-    std::size_t size_ = 0;
+    std::vector<OutputDelta> values_;
+    std::vector<ninfer::OutputEvent> events_;
 };
 
 class OutputSession {
@@ -101,7 +108,11 @@ public:
                                                   std::uint32_t budget_remaining,
                                                   FinishReason limit_reason);
     [[nodiscard]] runtime::OutputDecision preview_terminal(FinishReason reason);
-    [[nodiscard]] PublishedOutput commit_preview() noexcept;
+    [[nodiscard]] PublishedOutput commit_preview();
+    // Drain model-origin structured tool calls accumulated by committed previews.
+    [[nodiscard]] std::vector<ninfer::GeneratedToolCall> take_tool_calls() noexcept;
+    // Request-local output/tool error. No error pending means no value; published events are not retracted.
+    [[nodiscard]] std::optional<std::string> output_error() const noexcept;
     [[nodiscard]] std::uint32_t reasoning_tokens() const noexcept;
 
     // TEMPORARY debug capture aid (see runtime/engine/raw_output_log.h). Decodes the committed
@@ -136,12 +147,15 @@ public:
     [[nodiscard]] std::uint32_t count_tokens(PromptInput input,
                                              const PreparationControl& control = {}) const;
     [[nodiscard]] PreparedPrompt prepare_tokens(std::vector<TokenId> token_ids,
-                                                bool allow_prefix_identity = true) const;
+                                                 bool allow_prefix_identity = true,
+                                                 std::vector<std::string> tool_jsons = {}) const;
     [[nodiscard]] PromptCapabilities prompt_capabilities() const noexcept;
     [[nodiscard]] MediaCacheSummary media_cache_summary() const;
     [[nodiscard]] OutputSession make_output_session(const PreparedPrompt& prompt,
-                                                    const StopPolicy& caller_stop,
-                                                    const OutputOptions& output = {}) const;
+                                                     const StopPolicy& caller_stop,
+                                                     const OutputOptions& output = {},
+                                                     const ninfer::ToolChoice& tool_choice = {},
+                                                     const ninfer::OutputConstraint& constraint = {}) const;
     [[nodiscard]] const StopPolicy& default_stop_policy() const noexcept;
 
 private:

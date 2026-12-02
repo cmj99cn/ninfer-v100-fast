@@ -21,6 +21,9 @@
 #include "targets/qwen4_exp/impl/runtime/activation_dtype.h"
 #include "targets/qwen4_exp/impl/runtime/text_context.h"
 
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
+
 #include <algorithm>
 #include <array>
 #include <cstring>
@@ -341,31 +344,31 @@ inline void TextState::reset() {
     DeviceScope scope(device_);
     if (ple_prefetch_.valid()) { ple_prefetch_.wait(); }
     if (ple_ready_ != nullptr) { (void)cudaEventSynchronize(ple_ready_); }
-    conv_states_.fill(0);
-    recurrent_states_.fill(0);
-    gdn_replay_backing_.fill(0);
-    verification_.qsa_raw_keys.fill(0);
-    verification_.qsa_rope.fill(0);
-    verification_.qsa_base.fill(0);
-    verification_.qsa_before_keys.fill(0);
-    verification_.qsa_before_rope.fill(0);
-    verification_.ple_values.fill(0);
-    verification_.ple_before.fill(0);
-    verification_.residual.fill(0);
-    verification_.columns.fill(0);
-    k_pages_.fill(0);
-    v_pages_.fill(0);
-    index_k_pages_.fill(0);
-    tail_raw_keys_.fill(0);
-    tail_first_rope_.fill(0);
-    after_raw_keys_.fill(0);
-    after_first_rope_.fill(0);
-    record_raw_keys_.fill(0);
-    record_rope_positions_.fill(0);
-    record_base_positions_.fill(0);
-    ple_history_.fill(0);
-    ple_rows_.fill(0);
-    ple_staged_rows_.fill(0);
+    conv_states_.fill_async(0, stream_);
+    recurrent_states_.fill_async(0, stream_);
+    gdn_replay_backing_.fill_async(0, stream_);
+    verification_.qsa_raw_keys.fill_async(0, stream_);
+    verification_.qsa_rope.fill_async(0, stream_);
+    verification_.qsa_base.fill_async(0, stream_);
+    verification_.qsa_before_keys.fill_async(0, stream_);
+    verification_.qsa_before_rope.fill_async(0, stream_);
+    verification_.ple_values.fill_async(0, stream_);
+    verification_.ple_before.fill_async(0, stream_);
+    verification_.residual.fill_async(0, stream_);
+    verification_.columns.fill_async(0, stream_);
+    k_pages_.fill_async(0, stream_);
+    v_pages_.fill_async(0, stream_);
+    index_k_pages_.fill_async(0, stream_);
+    tail_raw_keys_.fill_async(0, stream_);
+    tail_first_rope_.fill_async(0, stream_);
+    after_raw_keys_.fill_async(0, stream_);
+    after_first_rope_.fill_async(0, stream_);
+    record_raw_keys_.fill_async(0, stream_);
+    record_rope_positions_.fill_async(0, stream_);
+    record_base_positions_.fill_async(0, stream_);
+    ple_history_.fill_async(0, stream_);
+    ple_rows_.fill_async(0, stream_);
+    ple_staged_rows_.fill_async(0, stream_);
     {
         std::vector<std::int32_t> table(pages_);
         for (std::size_t page = 0; page < pages_; ++page) {
@@ -373,6 +376,7 @@ inline void TextState::reset() {
         }
         page_table_.copy_from_host(table.data(), pages_ * 4);
     }
+    CUDA_CHECK(cudaStreamSynchronize(stream_));
     next_position_ = 0;
     ple_tail_[0]   = TextConfig::eos_token_id;
     ple_tail_[1]   = TextConfig::eos_token_id;
@@ -836,10 +840,13 @@ inline void TextTrunk::commit_verified_span(std::span<const TokenId> verify_toke
     });
 }
 
-inline TokenId TextTrunk::prefill(std::span<const TokenId> tokens) { return forward(tokens); }
+inline TokenId TextTrunk::prefill(std::span<const TokenId> tokens,
+                                 const runtime::GrammarMask& grammar_mask) {
+    return forward(tokens, {}, grammar_mask);
+}
 
-inline TokenId TextTrunk::decode(TokenId token) {
-    return forward(std::span<const TokenId>{&token, 1});
+inline TokenId TextTrunk::decode(TokenId token, const runtime::GrammarMask& grammar_mask) {
+    return forward(std::span<const TokenId>{&token, 1}, {}, grammar_mask);
 }
 
 inline std::vector<TokenId> TextTrunk::decode_span(std::span<const TokenId> tokens) {
@@ -1237,8 +1244,54 @@ inline void TextTrunk::run_ple(std::int32_t T,
     });
 }
 
+inline bool grammar_mask_allows(const runtime::GrammarMask& mask, std::uint32_t token) noexcept {
+    return mask.allows(token);
+}
+
+inline float grammar_logit_value(const std::uint16_t word) noexcept {
+    if constexpr (kTextActivationDtype == DType::FP16) {
+        __half value;
+        std::memcpy(&value, &word, sizeof(value));
+        return __half2float(value);
+    } else {
+        __nv_bfloat16 value;
+        std::memcpy(&value, &word, sizeof(value));
+        return __bfloat162float(value);
+    }
+}
+
+inline std::vector<std::int32_t> grammar_masked_winners(const Tensor& logits, std::int32_t tokens,
+                                                         const runtime::GrammarMask& mask,
+                                                         cudaStream_t stream) {
+    const std::int32_t vocabulary = TextConfig::vocab;
+    std::vector<std::uint16_t> raw(static_cast<std::size_t>(vocabulary) *
+                                   static_cast<std::size_t>(tokens));
+    CUDA_CHECK(cudaMemcpy(raw.data(), logits.data, raw.size() * sizeof(std::uint16_t),
+                          cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    std::vector<std::int32_t> winners(static_cast<std::size_t>(tokens), -1);
+    for (std::int32_t t = 0; t < tokens; ++t) {
+        const std::uint16_t* column =
+            raw.data() + static_cast<std::size_t>(t) * static_cast<std::size_t>(vocabulary);
+        float best = 0.0F;
+        bool have_best = false;
+        for (std::int32_t v = 0; v < vocabulary; ++v) {
+            if (!grammar_mask_allows(mask, static_cast<std::uint32_t>(v))) { continue; }
+            const float value = grammar_logit_value(column[static_cast<std::size_t>(v)]);
+            if (!have_best || value > best) {
+                best = value;
+                have_best = true;
+                winners[static_cast<std::size_t>(t)] = v;
+            }
+        }
+        if (!have_best) { throw std::logic_error("grammar mask has no allowed token"); }
+    }
+    return winners;
+}
+
 inline TokenId TextTrunk::forward(std::span<const TokenId> tokens,
-                                  std::span<std::int32_t> winner_out) {
+                                  std::span<std::int32_t> winner_out,
+                                  const runtime::GrammarMask& grammar_mask) {
     const std::int32_t T = static_cast<std::int32_t>(tokens.size());
     for_each_rank([&](int rank) {
         NINFER_QWEN4EXP_GRAPH_PREPARE_PLE(rank, *states_[static_cast<std::size_t>(rank)], tokens);
@@ -1599,15 +1652,24 @@ inline TokenId TextTrunk::forward(std::span<const TokenId> tokens,
         NINFER_QWEN4EXP_DIAG_MARK("head_gather");
         NINFER_QWEN4EXP_LAST_STAGE(sample[slot], logits[slot]);
         winner[slot] = activations_[slot]->alloc(DType::I32, {T});
-        NINFER_QWEN4EXP_DIAG_OP_BEGIN("argmax");
-        ops::argmax(logits[slot], winner[slot], TextConfig::vocab, stream_for(rank));
-        NINFER_QWEN4EXP_DIAG_OP_END("argmax");
-        NINFER_QWEN4EXP_DIAG_MARK("argmax");
+        if (!grammar_mask.active()) {
+            NINFER_QWEN4EXP_DIAG_OP_BEGIN("argmax");
+            ops::argmax(logits[slot], winner[slot], TextConfig::vocab, stream_for(rank));
+            NINFER_QWEN4EXP_DIAG_OP_END("argmax");
+            NINFER_QWEN4EXP_DIAG_MARK("argmax");
+        }
     });
 
     NINFER_QWEN4EXP_GRAPH_FINISH_SYNC();
     std::int32_t token = 0;
-    if (winner_out.size() >= static_cast<std::size_t>(T)) {
+    if (grammar_mask.active()) {
+        const std::vector<std::int32_t> winners =
+            grammar_masked_winners(logits[0], T, grammar_mask, stream_for(0));
+        if (winner_out.size() >= static_cast<std::size_t>(T)) {
+            std::copy(winners.begin(), winners.end(), winner_out.begin());
+        }
+        token = winners[static_cast<std::size_t>(T - 1)];
+    } else if (winner_out.size() >= static_cast<std::size_t>(T)) {
         NINFER_QWEN4EXP_GRAPH_WINNER_COPY(winner_out.data(), winner[0].data,
                                           static_cast<std::size_t>(T) * 4, stream_for(0));
         token = winner_out[static_cast<std::size_t>(T - 1)];

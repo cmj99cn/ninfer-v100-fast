@@ -23,8 +23,10 @@ int q5_volta_mma_splits(std::int32_t n, std::int32_t k, std::int32_t t) noexcept
 
 std::size_t q5_volta_mma_workspace_bytes(std::int32_t n, std::int32_t k,
                                          std::int32_t t) noexcept {
-    if (q5_volta_mma_splits(n, k, t) == 1) { return 0; }
-    return static_cast<std::size_t>(n) * static_cast<std::size_t>(t) * sizeof(float);
+    const int splits = q5_volta_mma_splits(n, k, t);
+    if (splits == 1) { return 0; }
+    return static_cast<std::size_t>(splits) * static_cast<std::size_t>(n) *
+           static_cast<std::size_t>(t) * sizeof(float);
 }
 
 bool q5_volta_mma_supported(std::int32_t n, std::int32_t k, std::int32_t t) noexcept {
@@ -83,7 +85,6 @@ void launch_q5_volta_mma(const Tensor& x, const Weight& w, Tensor& out, bool add
     auto scope           = ws.scope();
     const DeviceSpan buf = ws.alloc_bytes(q5_volta_mma_workspace_bytes(n, k, t));
     auto* partial        = static_cast<float*>(buf.data);
-    CUDA_CHECK(cudaMemsetAsync(partial, 0, q5_volta_mma_workspace_bytes(n, k, t), stream));
 
     q5_volta_mma_gemm_kernel<false, false><<<grid, S::kThreads, 0, stream>>>(
         codes, high, scales, xd, partial, out_data, out_ld, n, k, t, padded_groups, splits);
@@ -94,11 +95,11 @@ void launch_q5_volta_mma(const Tensor& x, const Weight& w, Tensor& out, bool add
     const unsigned blocks =
         static_cast<unsigned>((count + kNarrowThreads - 1) / kNarrowThreads);
     if (add_residual) {
-        q5_volta_mma_narrow_kernel<true><<<blocks, kNarrowThreads, 0, stream>>>(
-            partial, out_data, n, t, out_ld);
+        q5_volta_mma_reduce_kernel<true><<<blocks, kNarrowThreads, 0, stream>>>(
+            partial, out_data, n, t, out_ld, splits);
     } else {
-        q5_volta_mma_narrow_kernel<false><<<blocks, kNarrowThreads, 0, stream>>>(
-            partial, out_data, n, t, out_ld);
+        q5_volta_mma_reduce_kernel<false><<<blocks, kNarrowThreads, 0, stream>>>(
+            partial, out_data, n, t, out_ld, splits);
     }
     CUDA_CHECK(cudaGetLastError());
 }

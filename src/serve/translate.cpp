@@ -213,6 +213,23 @@ ninfer::RequestOptions to_request_options(const GenerationRequest& request,
                                    .include_in_output = false});
         }
     }
+    // Tool selection reaches the core output session (same contract used to render tools).
+    switch (request.tool_choice.mode) {
+    case ToolChoiceMode::None: options.tool_choice.mode = ninfer::ToolChoiceMode::None; break;
+    case ToolChoiceMode::Required: options.tool_choice.mode = ninfer::ToolChoiceMode::Required; break;
+    case ToolChoiceMode::Named:
+        options.tool_choice.mode = ninfer::ToolChoiceMode::Named;
+        options.tool_choice.name = request.tool_choice.name;
+        break;
+    case ToolChoiceMode::Auto: options.tool_choice.mode = ninfer::ToolChoiceMode::Auto; break;
+    }
+    if (!request.uses_tools() && request.tool_choice.mode != ToolChoiceMode::Named) {
+        options.tool_choice.mode = ninfer::ToolChoiceMode::None;
+    }
+    // Constrained output: tool-capable requests constrain to strict Qwen tool calls. No grammar is
+    // built here (see product notes); the strict core scanner checks structure + contract.
+    options.constraint = request.uses_tools() ? ninfer::OutputConstraint::tool_call()
+                                              : ninfer::OutputConstraint::none();
     return options;
 }
 

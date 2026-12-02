@@ -1153,10 +1153,14 @@ reduction-association change is neutral on real text; the new profile is accepte
 
 **Re-baselined golden after the PLE/GDN quality fixes (R56).** The canonical three-token public-Engine
 route changed from `4818 84666 5396` to `504 359 81486` on the same eight-token prompt
-`1024 7 98140 33 4097 512 100 2048`. On that prompt the independent FP64 oracle now samples
-`504 359 128` greedily (first two tokens match the new golden, the third is a boundary event with
-oracle margin `1.5897`), with oracle mean teacher-forced NLL `15.2346267900` and oracle NLL of its
-own first greedy token `1.4432362860`. On the capital5 prompt the 48-layer TP2 engine now samples
+`1024 7 98140 33 4097 512 100 2048`. The independent FP64 oracle samples `504 359 128` greedily on
+that prompt; the first two tokens match the production route, and the third is an oracle-margin
+disagreement (margin `1.5897`) with the old production route, so `81486` is a boundary token rather
+than the oracle argmax. The canonical
+golden is re-baselined to the oracle sequence `504 359 128`, and
+`tests/targets/qwen3_8_flash_next/test_engine_route.cpp` asserts that oracle baseline. Oracle mean
+teacher-forced NLL is `15.2346267900` and oracle NLL of its own first greedy token is
+`1.4432362860`. On the capital5 prompt the 48-layer TP2 engine now samples
 first token `11751` (` Paris`) with mean NLL `3.7311021849`, against the FP64 oracle's `11751` and
 `3.7321504757`. This is the R56 record: (i) the old and new three-token sequences above, (ii) the
 reference greedy and NLL on the same sample, and (iii) the arithmetic causes: the PLE nibble-to-value

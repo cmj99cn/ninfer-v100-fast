@@ -8,6 +8,7 @@
 #include "targets/qwen3_6/impl/frontend/processor.h"
 #include "targets/qwen3_6/impl/frontend/test_access.h"
 #include "targets/qwen3_6/impl/frontend/tokenizer.h"
+#include "frontend/qwen_tool_call_output_decoder.h"
 #include "text/unicode.h"
 #include "runtime/prefix_cache/prefix_index.h"
 
@@ -278,6 +279,33 @@ std::vector<fi::ChatMessage> convert_messages(std::vector<ChatMessage> messages)
     return result;
 }
 
+// Extract a `ninfer::ToolDeclaration` from a rendered tool JSON object. Accepts both
+// `{"type":"function","function":{...}}` and a bare `{"name":...}` shape. Malformed JSON yields an
+// empty declaration (the tool is then not matchable/executable), it never throws.
+ninfer::ToolDeclaration parse_tool_declaration(const std::string& tool_json) {
+    ninfer::ToolDeclaration declaration;
+    try {
+        const Json value = Json::parse(tool_json);
+        const Json* fn   = &value;
+        if (value.is_object() && value.contains("function") && value.at("function").is_object()) {
+            fn = &value.at("function");
+        }
+        if (!fn->is_object()) { return declaration; }
+        if (fn->contains("name") && fn->at("name").is_string()) {
+            declaration.name = fn->at("name").get<std::string>();
+        }
+        if (fn->contains("description") && fn->at("description").is_string()) {
+            declaration.description = fn->at("description").get<std::string>();
+        }
+        if (fn->contains("parameters")) { declaration.parameters_json = fn->at("parameters").dump(); }
+        if (fn->contains("strict") && fn->at("strict").is_boolean()) {
+            declaration.strict = fn->at("strict").get<bool>();
+        }
+        declaration.definition_json = tool_json;
+    } catch (const nlohmann::json::exception&) { return {}; }
+    return declaration;
+}
+
 fi::ChatRenderOptions render_options(const PromptOptions& options) {
     return fi::ChatRenderOptions{.add_generation_prompt = options.add_generation_prompt,
                                  .enable_thinking       = options.enable_thinking,
@@ -418,11 +446,15 @@ std::size_t channel_index(OutputChannel channel) noexcept {
 
 void append_delta(PublishedOutput& output, OutputChannel channel, std::string text) {
     if (text.empty()) { return; }
-    if (!output.empty() && output.back().channel == channel) {
-        output.back().text += text;
-    } else {
-        output.push_back(OutputDelta{.channel = channel, .text = std::move(text)});
+    output.push_back(OutputDelta{.channel = channel, .text = std::move(text)});
+}
+
+void append_event(PublishedOutput& output, ninfer::OutputEvent event) {
+    if (auto* delta = std::get_if<ninfer::OutputDelta>(&event); delta != nullptr) {
+        append_delta(output, delta->channel, delta->text);
+        return;
     }
+    output.push_event(std::move(event));
 }
 
 constexpr std::string_view kReplacementCharacter = "\xef\xbf\xbd";
@@ -810,10 +842,12 @@ public:
 class OutputSession::Impl {
 public:
     Impl(std::shared_ptr<const fi::Tokenizer> tokenizer_, StopPolicy policy_, OutputOptions output,
-         bool starts_in_reasoning, std::vector<TokenId> debug_prompt_tail_)
+         bool starts_in_reasoning, std::vector<TokenId> debug_prompt_tail_,
+         ninfer::ToolCallOutputContract tool_contract, bool tool_enabled)
         : tokenizer(std::move(tokenizer_)), policy(std::move(policy_)),
           preserve_special(output.raw || output.preserve_special_tokens),
-          debug_prompt_tail(std::move(debug_prompt_tail_)) {
+          debug_prompt_tail(std::move(debug_prompt_tail_)), tool_enabled(tool_enabled),
+          tool_decoder(std::move(tool_contract), output.raw || !tool_enabled) {
         state.in_reasoning = starts_in_reasoning && !output.raw;
     }
 
@@ -824,7 +858,10 @@ public:
     DecoderState preview_state;
     PublishedOutput preview_output;
     bool preview_ready = false;
+    ninfer::FinishReason preview_finish_reason = ninfer::FinishReason::None;
     std::vector<TokenId> debug_prompt_tail;
+    bool tool_enabled = false;
+    ninfer::qwen_frontend::ToolCallOutputDecoder tool_decoder;
 };
 
 std::span<const std::int32_t> PreparedPromptData::position_axis(int axis) const {
@@ -874,27 +911,37 @@ PromptPreparationStats PreparedPrompt::preparation_stats() const noexcept {
 PreparedPrompt::operator bool() const noexcept { return data_ != nullptr; }
 
 PublishedOutput::PublishedOutput(PublishedOutput&& other) noexcept
-    : values_(std::move(other.values_)), size_(std::exchange(other.size_, 0)) {}
+    : values_(std::move(other.values_)), events_(std::move(other.events_)) {}
 
 PublishedOutput& PublishedOutput::operator=(PublishedOutput&& other) noexcept {
     if (this != &other) {
         values_ = std::move(other.values_);
-        size_   = std::exchange(other.size_, 0);
+        events_ = std::move(other.events_);
     }
     return *this;
 }
 
 void PublishedOutput::clear() noexcept {
-    for (std::size_t index = 0; index < size_; ++index) { values_[index] = {}; }
-    size_ = 0;
+    values_.clear();
+    events_.clear();
 }
 
 void PublishedOutput::push_back(OutputDelta value) {
-    if (size_ == values_.size()) {
-        throw std::logic_error("output decoder produced more than two channel transitions");
+    // Merge consecutive same-channel deltas only when no structured event separates them.
+    if (!events_.empty() && !values_.empty()) {
+        if (auto* last = std::get_if<ninfer::OutputDelta>(&events_.back());
+            last != nullptr && last->channel == value.channel &&
+            values_.back().channel == value.channel && values_.back().text == last->text) {
+            values_.back().text += value.text;
+            last->text += value.text;
+            return;
+        }
     }
-    values_[size_++] = std::move(value);
+    values_.push_back(value);
+    events_.push_back(value);
 }
+
+void PublishedOutput::push_event(ninfer::OutputEvent event) { events_.push_back(std::move(event)); }
 
 OutputSession::OutputSession() noexcept                           = default;
 OutputSession::~OutputSession()                                   = default;
@@ -924,7 +971,8 @@ runtime::OutputDecision OutputSession::preview(std::span<const TokenId> tokens,
     impl_->preview_output.clear();
 
     const auto complete = [&](std::uint32_t count, FinishReason reason) {
-        impl_->preview_ready = true;
+        impl_->preview_ready    = true;
+        impl_->preview_finish_reason = reason;
         return runtime::OutputDecision{.accepted_tokens = count, .finish_reason = reason};
     };
 
@@ -989,18 +1037,58 @@ runtime::OutputDecision OutputSession::preview_terminal(FinishReason reason) {
     impl_->preview_state = impl_->state;
     impl_->preview_output.clear();
     terminalize(impl_->preview_state, impl_->policy, impl_->preview_output, 0);
-    impl_->preview_ready = true;
+    impl_->preview_ready         = true;
+    impl_->preview_finish_reason = reason;
     return runtime::OutputDecision{.accepted_tokens = 0, .finish_reason = reason};
 }
 
-PublishedOutput OutputSession::commit_preview() noexcept {
+PublishedOutput OutputSession::commit_preview() {
     if (impl_ == nullptr || !impl_->preview_ready) { std::terminate(); }
     using std::swap;
     swap(impl_->state, impl_->preview_state);
-    PublishedOutput output = std::move(impl_->preview_output);
+    PublishedOutput raw_output = std::move(impl_->preview_output);
     impl_->preview_output.clear();
     impl_->preview_ready = false;
+
+    // qwen3_6 keeps its existing OutputDelta pipeline. When structured tools are enabled for a
+    // declared-tool contract, route only Content through the shared core ToolCallOutputDecoder;
+    // Reasoning is unchanged. raw=true or no declared tools constructs no tool events.
+    if (!impl_->tool_enabled || impl_->tool_decoder.raw()) { return raw_output; }
+
+    PublishedOutput output;
+    std::vector<ninfer::OutputEvent> tool_events;
+    for (const ninfer::OutputDelta& delta : raw_output) {
+        if (delta.channel == ninfer::OutputChannel::Reasoning) {
+            append_delta(output, ninfer::OutputChannel::Reasoning, delta.text);
+            continue;
+        }
+        if (delta.text.empty()) { continue; }
+        std::vector<ninfer::OutputEvent> events = impl_->tool_decoder.feed(delta.text);
+        tool_events.insert(tool_events.end(), events.begin(), events.end());
+    }
+    if (impl_->state.terminal) {
+        std::vector<ninfer::OutputEvent> events =
+            impl_->tool_decoder.finish(impl_->preview_finish_reason);
+        tool_events.insert(tool_events.end(), events.begin(), events.end());
+    }
+
+    // Preserve reasoning ordering, then publish the Content/tool event stream from the shared
+    // decoder. `PublishedOutput` also retains OutputDelta-only compatibility.
+    // The shared decoder emits Content deltas; append them via append_event.
+    // Reasoning events above are already in `output`; Content/tool events are appended in order.
+    for (const ninfer::OutputEvent& event : tool_events) { append_event(output, event); }
     return output;
+}
+
+std::vector<ninfer::GeneratedToolCall> OutputSession::take_tool_calls() noexcept {
+    if (impl_ == nullptr) { return {}; }
+    try {
+        return impl_->tool_decoder.take_tool_calls();
+    } catch (...) { return {}; }
+}
+
+std::optional<std::string> OutputSession::output_error() const noexcept {
+    return impl_ != nullptr ? impl_->tool_decoder.error() : std::nullopt;
 }
 
 std::uint32_t OutputSession::reasoning_tokens() const noexcept {
@@ -1138,6 +1226,7 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
         ninfer::prefix_cache::chain_block_hashes(result.token_ids, result.block_extras);
     result.identity.reusable   = true;
     result.starts_in_reasoning = options.add_generation_prompt && options.enable_thinking;
+    result.tool_jsons          = options.tool_jsons;
     result.prepare.seconds     = std::chrono::duration<double>(Clock::now() - start).count();
     return PreparedPrompt(std::move(prepared));
 }
@@ -1196,7 +1285,8 @@ MediaCacheSummary Frontend::media_cache_summary() const {
 }
 
 PreparedPrompt Frontend::prepare_tokens(std::vector<TokenId> token_ids,
-                                        bool allow_prefix_identity) const {
+                                        bool allow_prefix_identity,
+                                        std::vector<std::string> tool_jsons) const {
     const auto start = Clock::now();
     (void)checked_token_count(token_ids.size());
     for (const TokenId token : token_ids) {
@@ -1212,14 +1302,52 @@ PreparedPrompt Frontend::prepare_tokens(std::vector<TokenId> token_ids,
     result.block_hashes = ninfer::prefix_cache::chain_block_hashes(result.token_ids);
     result.block_extras.assign(result.block_hashes.size(), 0);
     result.identity.reusable = allow_prefix_identity;
+    result.tool_jsons        = std::move(tool_jsons);
     result.prepare.seconds   = std::chrono::duration<double>(Clock::now() - start).count();
     return PreparedPrompt(std::move(prepared));
 }
 
 OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
                                             const StopPolicy& caller_stop,
-                                            const OutputOptions& output) const {
+                                            const OutputOptions& output,
+                                            const ninfer::ToolChoice& tool_choice,
+                                            const ninfer::OutputConstraint& constraint) const {
     if (prompt.data_ == nullptr) { throw std::invalid_argument("prepared prompt is empty"); }
+    // qwen3_6 structured output is limited to model-origin calls to explicitly declared tools.
+    // `OutputConstraint::none()` is unconstrained; `OutputConstraint::tool_call()` selects the
+    // strict `<tool_call>` structure. Grammar/JSON/choice/regex constraints are not silently
+    // discarded: this target does not implement them.
+    if (constraint.kind != ninfer::OutputConstraintKind::None &&
+        constraint.kind != ninfer::OutputConstraintKind::ToolCall) {
+        throw std::invalid_argument(
+            "qwen3_6 supports only OutputConstraintKind::None/ToolCall; grammar/JSON/choice/regex "
+            "constraints are not supported");
+    }
+
+    ninfer::ToolCallOutputContract tool_contract;
+    tool_contract.tools.reserve(prompt.data_->tool_jsons.size());
+    for (const std::string& tool_json : prompt.data_->tool_jsons) {
+        ninfer::ToolDeclaration declaration = parse_tool_declaration(tool_json);
+        if (!declaration.name.empty()) { tool_contract.tools.push_back(std::move(declaration)); }
+    }
+    tool_contract.required = tool_choice.mode == ninfer::ToolChoiceMode::Required ||
+                             tool_choice.mode == ninfer::ToolChoiceMode::Named;
+    tool_contract.parallel = tool_choice.parallel;
+    if (tool_choice.mode == ninfer::ToolChoiceMode::Named) {
+        tool_contract.allowed_names = std::vector<std::string>{tool_choice.name};
+    } else if (tool_choice.allowed_names) {
+        tool_contract.allowed_names = tool_choice.allowed_names;
+    }
+
+    const bool tool_choice_enabled = tool_choice.mode != ninfer::ToolChoiceMode::None;
+    const bool output_tool_constraint = constraint.kind == ninfer::OutputConstraintKind::ToolCall;
+    const bool requested_tool = tool_choice_enabled && !tool_contract.tools.empty() &&
+                                (constraint.kind == ninfer::OutputConstraintKind::None ||
+                                 output_tool_constraint);
+    const bool tool_enabled = !output.raw && requested_tool;
+    ninfer::ToolCallOutputContract shared_tool_contract = tool_contract;
+    if (!tool_enabled) { tool_contract = ninfer::ToolCallOutputContract{}; }
+
     StopPolicy policy = merge_stop_policy(*impl_->tokenizer, caller_stop);
     if (output.raw) { policy.publish_stop_token = true; }
     // TEMPORARY debug capture aid: keep the tail of the prompt so a caller can see whether the
@@ -1231,7 +1359,7 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
                                            ids.end());
     return OutputSession(std::make_unique<OutputSession::Impl>(
         impl_->tokenizer, std::move(policy), output, prompt.data_->starts_in_reasoning,
-        std::move(debug_prompt_tail)));
+        std::move(debug_prompt_tail), std::move(shared_tool_contract), tool_enabled));
 }
 
 const StopPolicy& Frontend::default_stop_policy() const noexcept { return impl_->defaults; }

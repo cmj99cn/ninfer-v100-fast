@@ -1,8 +1,11 @@
 #include <ninfer/targets/qwen4_exp/frontend.h>
 
 #include "frontend/chat_template.h"
+#include "frontend/qwen_tool_call_grammar.h"
+#include "frontend/qwen_tool_call_output_decoder.h"
 #include "frontend/tokenizer.h"
 #include "runtime/prefix_cache/prefix_index.h"
+#include "text/grammar.h"
 #include "text/unicode.h"
 
 #include <nlohmann/json.hpp>
@@ -13,6 +16,7 @@
 #include <cctype>
 #include <cstddef>
 #include <cstdint>
+#include <iterator>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -34,6 +38,31 @@ constexpr std::size_t kTokenDomain = 248077;
 constexpr std::string_view kThinkClose = "</think>";
 constexpr std::string_view kReplacementCharacter = "\xef\xbf\xbd";
 constexpr std::string_view kToolCallOpen = "<tool_call>";
+
+// Extract a `ninfer::ToolDeclaration` from a rendered tool JSON object. Accepts both
+// `{"type":"function","function":{...}}` and a bare `{"name":...}` shape. Malformed JSON yields an
+// empty declaration (the tool is then not matchable/executable), it never throws.
+ninfer::ToolDeclaration parse_tool_declaration(const std::string& tool_json) {
+    ninfer::ToolDeclaration declaration;
+    try {
+        const Json value = Json::parse(tool_json);
+        const Json* fn = &value;
+        if (value.is_object() && value.contains("function") && value.at("function").is_object()) {
+            fn = &value.at("function");
+        }
+        if (!fn->is_object()) { return declaration; }
+        if (fn->contains("name") && fn->at("name").is_string()) {
+            declaration.name = fn->at("name").get<std::string>();
+        }
+        if (fn->contains("description") && fn->at("description").is_string()) {
+            declaration.description = fn->at("description").get<std::string>();
+        }
+        if (fn->contains("parameters")) { declaration.parameters_json = fn->at("parameters").dump(); }
+        if (fn->contains("strict") && fn->at("strict").is_boolean()) { declaration.strict = fn->at("strict").get<bool>(); }
+        declaration.definition_json = tool_json;
+    } catch (const nlohmann::json::exception&) { return {}; }
+    return declaration;
+}
 
 Json parse_resource_json(std::string_view bytes, std::string_view name) {
     try {
@@ -195,13 +224,24 @@ std::size_t channel_index(OutputChannel channel) noexcept {
     return channel == OutputChannel::Reasoning ? 0 : 1;
 }
 
-void append_delta(std::vector<OutputDelta>& output, OutputChannel channel, std::string text) {
+void append_delta(PublishedOutput& output, OutputChannel channel, std::string text) {
     if (text.empty()) { return; }
-    if (!output.empty() && output.back().channel == channel) {
-        output.back().text += text;
-    } else {
-        output.push_back(OutputDelta{.channel = channel, .text = std::move(text)});
+    if (!output.empty()) {
+        if (auto* last = std::get_if<OutputDelta>(&output.back());
+            last != nullptr && last->channel == channel) {
+            last->text += text;
+            return;
+        }
     }
+    output.push_back(OutputDelta{.channel = channel, .text = std::move(text)});
+}
+
+void append_event(PublishedOutput& output, ninfer::OutputEvent event) {
+    if (auto* delta = std::get_if<ninfer::OutputDelta>(&event)) {
+        append_delta(output, delta->channel, std::move(delta->text));
+        return;
+    }
+    output.push_back(std::move(event));
 }
 
 // Incremental UTF-8 decoding of a byte-level token stream. This scan is TOTAL: a trailing
@@ -277,6 +317,9 @@ struct DecoderState {
     bool terminal                  = false;
     std::uint64_t decoded_bytes    = 0;
     std::uint32_t reasoning_tokens = 0;
+    // tool output is produced solely by shared ninfer::qwen_frontend::ToolCallOutputDecoder
+    bool tool_enabled              = false;
+    ninfer::ToolCallOutputContract tool_contract;
 };
 
 struct StopMatch {
@@ -284,7 +327,7 @@ struct StopMatch {
     std::uint32_t committed_tokens  = 0;
     std::uint64_t byte_cut          = 0;
     std::uint32_t declaration_order = 0;
-    std::vector<OutputDelta> output;
+    PublishedOutput output;
 };
 
 bool stop_match_precedes(std::uint32_t committed_tokens, std::uint64_t byte_cut,
@@ -307,7 +350,7 @@ std::size_t stop_hold_size(std::string_view text, OutputChannel channel, const S
 }
 
 void feed_channel(DecoderState& state, OutputChannel channel, std::string_view text,
-                  const StopPolicy& policy, std::vector<OutputDelta>& emitted,
+                  const StopPolicy& policy, PublishedOutput& emitted,
                   std::uint32_t committed_tokens, StopMatch* best_match) {
     if (text.empty()) { return; }
     std::string combined          = state.stop_pending[channel_index(channel)];
@@ -325,11 +368,11 @@ void feed_channel(DecoderState& state, OutputChannel channel, std::string_view t
             const auto order             = static_cast<std::uint32_t>(declaration);
             if (!stop_match_precedes(committed_tokens, byte_cut, order, *best_match)) { continue; }
 
-            std::vector<OutputDelta> candidate = emitted;
+            PublishedOutput candidate = emitted;
             append_delta(candidate, channel, combined.substr(0, found));
             if (stop.include_in_output) { append_delta(candidate, channel, stop.text); }
             *best_match = StopMatch{.found             = true,
-                                    .committed_tokens  = committed_tokens,
+                                    .committed_tokens  = committed_tokens == 0 ? 0 : committed_tokens - 1,
                                     .byte_cut          = byte_cut,
                                     .declaration_order = order,
                                     .output            = std::move(candidate)};
@@ -342,14 +385,20 @@ void feed_channel(DecoderState& state, OutputChannel channel, std::string_view t
     state.decoded_bytes += text.size();
 }
 
-void close_channel(DecoderState& state, OutputChannel channel, std::vector<OutputDelta>& emitted) {
+void close_channel(DecoderState& state, OutputChannel channel, PublishedOutput& emitted) {
     std::string& pending = state.stop_pending[channel_index(channel)];
     append_delta(emitted, channel, std::move(pending));
     pending.clear();
 }
 
+void emit_plain_content(DecoderState& state, std::string_view text, const StopPolicy& policy,
+                        PublishedOutput& emitted, std::uint32_t committed_tokens,
+                        StopMatch* best_match) {
+    feed_channel(state, OutputChannel::Content, text, policy, emitted, committed_tokens, best_match);
+}
+
 void feed_content(DecoderState& state, std::string text, const StopPolicy& policy,
-                  std::vector<OutputDelta>& emitted, std::uint32_t committed_tokens,
+                  PublishedOutput& emitted, std::uint32_t committed_tokens,
                   StopMatch* best_match) {
     if (state.strip_content_leading) {
         std::size_t begin = 0;
@@ -359,7 +408,8 @@ void feed_content(DecoderState& state, std::string text, const StopPolicy& polic
         text.erase(0, begin);
         if (!text.empty()) { state.strip_content_leading = false; }
     }
-    feed_channel(state, OutputChannel::Content, text, policy, emitted, committed_tokens, best_match);
+    if (text.empty()) { return; }
+    emit_plain_content(state, text, policy, emitted, committed_tokens, best_match);
 }
 
 bool is_line_boundary(char c) { return c == '\n' || c == '\r'; }
@@ -378,7 +428,7 @@ ToolCallPrefix tool_call_prefix(std::string_view text, std::size_t pos) {
 // call after at most one line boundary. A quoted copy inside code is published on the reasoning
 // channel instead. A deciding byte still in flight holds the tag for the next feed.
 void feed_decoded_text(DecoderState& state, std::string_view text, const StopPolicy& policy,
-                       std::vector<OutputDelta>& emitted, std::uint32_t committed_tokens,
+                       PublishedOutput& emitted, std::uint32_t committed_tokens,
                        StopMatch* best_match) {
     if (!state.in_reasoning) {
         feed_content(state, std::string(text), policy, emitted, committed_tokens, best_match);
@@ -446,7 +496,7 @@ void feed_decoded_text(DecoderState& state, std::string_view text, const StopPol
 }
 
 void feed_token_bytes(DecoderState& state, std::string bytes, const StopPolicy& policy,
-                      std::vector<OutputDelta>& emitted, std::uint32_t committed_tokens,
+                      PublishedOutput& emitted, std::uint32_t committed_tokens,
                       StopMatch* best_match) {
     state.utf8_pending += bytes;
     std::string text;
@@ -456,7 +506,7 @@ void feed_token_bytes(DecoderState& state, std::string bytes, const StopPolicy& 
     feed_decoded_text(state, text, policy, emitted, committed_tokens, best_match);
 }
 
-void terminalize(DecoderState& state, const StopPolicy& policy, std::vector<OutputDelta>& emitted,
+void terminalize(DecoderState& state, const StopPolicy& policy, PublishedOutput& emitted,
                  std::uint32_t committed_tokens) {
     if (!state.utf8_pending.empty()) {
         state.utf8_pending.clear();
@@ -523,9 +573,11 @@ public:
 class OutputSession::Impl {
 public:
     Impl(std::shared_ptr<const fi::Tokenizer> tokenizer_, StopPolicy policy_,
-         const OutputOptions& output, bool starts_in_reasoning)
+         const OutputOptions& output, bool starts_in_reasoning,
+         ninfer::ToolCallOutputContract tool_contract = {}, bool tool_enabled = false)
         : tokenizer(std::move(tokenizer_)), policy(std::move(policy_)),
-          preserve_special(output.raw || output.preserve_special_tokens) {
+          preserve_special(output.raw || output.preserve_special_tokens),
+          tool_decoder(std::move(tool_contract), output.raw || !tool_enabled) {
         state.in_reasoning = starts_in_reasoning && !output.raw;
     }
 
@@ -534,7 +586,12 @@ public:
     bool preserve_special = false;
     DecoderState state;
     DecoderState preview_state;
-    std::vector<OutputDelta> preview_output;
+    PublishedOutput preview_output;
+    std::vector<GeneratedToolCall> committed_tool_calls;
+    std::unique_ptr<ninfer::text::GrammarSession> grammar;
+    std::optional<std::string> output_error;
+    ninfer::qwen_frontend::ToolCallOutputDecoder tool_decoder;
+    ninfer::FinishReason preview_finish_reason = ninfer::FinishReason::None;
     bool preview_ready = false;
 };
 
@@ -583,58 +640,70 @@ runtime::OutputDecision OutputSession::preview(std::span<const TokenId> tokens,
     impl_->preview_output.clear();
 
     const auto complete = [&](std::uint32_t count, FinishReason reason) {
+        // Grammar accepts only the committed accepted prefix, including StopString truncation.
+        // Never accept the full licensed row when output policy trims it.
+        if (impl_->grammar != nullptr && count != 0) {
+            impl_->grammar->accept(tokens.subspan(0, count));
+        }
         impl_->preview_ready = true;
+        impl_->preview_finish_reason = reason;
         return runtime::OutputDecision{.accepted_tokens = count, .finish_reason = reason};
     };
 
-    for (std::size_t index = 0; index < tokens.size(); ++index) {
-        const std::uint32_t count = static_cast<std::uint32_t>(index + 1);
-        const TokenId token       = tokens[index];
-        if (!impl_->tokenizer->is_valid_token(token)) {
-            throw std::out_of_range("generated token is outside the checkpoint vocabulary: " +
-                                    std::to_string(token));
-        }
-
-        if (impl_->preview_state.in_reasoning) { ++impl_->preview_state.reasoning_tokens; }
-
-        const bool stop_token =
-            std::find(impl_->policy.token_ids.begin(), impl_->policy.token_ids.end(), token) !=
-            impl_->policy.token_ids.end();
-        DecoderState before_state;
-        std::vector<OutputDelta> before_output;
-        if (stop_token && !impl_->policy.publish_stop_token) {
-            before_state  = impl_->preview_state;
-            before_output = impl_->preview_output;
-        }
-
-        StopMatch match;
-        const std::string bytes =
-            impl_->tokenizer->decode_token_bytes(token, !impl_->preserve_special);
-        feed_token_bytes(impl_->preview_state, bytes, impl_->policy, impl_->preview_output, count,
-                         &match);
-
-        if (match.found) {
-            impl_->preview_state  = terminal_state(std::move(impl_->preview_state));
-            impl_->preview_output = std::move(match.output);
-            return complete(match.committed_tokens, FinishReason::StopString);
-        }
-
-        if (stop_token) {
-            if (!impl_->policy.publish_stop_token) {
-                impl_->preview_state  = std::move(before_state);
-                impl_->preview_output = std::move(before_output);
+    try {
+        for (std::size_t index = 0; index < tokens.size(); ++index) {
+            const std::uint32_t count = static_cast<std::uint32_t>(index + 1);
+            const TokenId token       = tokens[index];
+            if (!impl_->tokenizer->is_valid_token(token)) {
+                throw std::out_of_range("generated token is outside the checkpoint vocabulary: " +
+                                        std::to_string(token));
             }
-            terminalize(impl_->preview_state, impl_->policy, impl_->preview_output, count);
-            return complete(count, FinishReason::StopToken);
-        }
-    }
 
-    const auto count = static_cast<std::uint32_t>(tokens.size());
-    if (tokens.size() == budget_remaining) {
-        terminalize(impl_->preview_state, impl_->policy, impl_->preview_output, count);
-        return complete(count, limit_reason);
+            if (impl_->preview_state.in_reasoning) { ++impl_->preview_state.reasoning_tokens; }
+
+            const bool stop_token =
+                std::find(impl_->policy.token_ids.begin(), impl_->policy.token_ids.end(), token) !=
+                impl_->policy.token_ids.end();
+            DecoderState before_state;
+            PublishedOutput before_output;
+            if (stop_token && !impl_->policy.publish_stop_token) {
+                before_state       = impl_->preview_state;
+                before_output      = impl_->preview_output;
+            }
+
+            StopMatch match;
+            const std::string bytes =
+                impl_->tokenizer->decode_token_bytes(token, !impl_->preserve_special);
+            feed_token_bytes(impl_->preview_state, bytes, impl_->policy, impl_->preview_output, count,
+                             &match);
+
+            if (match.found) {
+                impl_->preview_state  = terminal_state(std::move(impl_->preview_state));
+                impl_->preview_output = std::move(match.output);
+                return complete(match.committed_tokens, FinishReason::StopString);
+            }
+
+            if (stop_token) {
+                if (!impl_->policy.publish_stop_token) {
+                    impl_->preview_state   = std::move(before_state);
+                    impl_->preview_output  = std::move(before_output);
+                }
+                terminalize(impl_->preview_state, impl_->policy, impl_->preview_output, count);
+                return complete(count, FinishReason::StopToken);
+            }
+        }
+
+        const auto count = static_cast<std::uint32_t>(tokens.size());
+        if (tokens.size() == budget_remaining) {
+            terminalize(impl_->preview_state, impl_->policy, impl_->preview_output, count);
+            return complete(count, limit_reason);
+        }
+        return complete(count, FinishReason::None);
+    } catch (...) {
+        discard_preview();
+        impl_->output_error = "output grammar rejected accepted prefix";
+        throw;
     }
-    return complete(count, FinishReason::None);
 }
 
 runtime::OutputDecision OutputSession::preview_terminal(FinishReason reason) {
@@ -649,17 +718,96 @@ runtime::OutputDecision OutputSession::preview_terminal(FinishReason reason) {
     impl_->preview_output.clear();
     terminalize(impl_->preview_state, impl_->policy, impl_->preview_output, 0);
     impl_->preview_ready = true;
+    impl_->preview_finish_reason = reason;
     return runtime::OutputDecision{.accepted_tokens = 0, .finish_reason = reason};
 }
 
-std::vector<OutputDelta> OutputSession::commit_preview() {
+PublishedOutput OutputSession::commit_preview() {
     if (impl_ == nullptr || !impl_->preview_ready) { std::terminate(); }
+    if (impl_->output_error) {
+        discard_preview();
+        throw ninfer::OutputError(*impl_->output_error);
+    }
     using std::swap;
     swap(impl_->state, impl_->preview_state);
-    std::vector<OutputDelta> output = std::move(impl_->preview_output);
+    PublishedOutput raw_output = std::move(impl_->preview_output);
     impl_->preview_output.clear();
     impl_->preview_ready = false;
+
+    PublishedOutput output;
+    if (impl_->state.tool_enabled && !impl_->tool_decoder.raw()) {
+        for (const ninfer::OutputEvent& event : raw_output) {
+            if (const auto* delta = std::get_if<ninfer::OutputDelta>(&event)) {
+                if (delta->channel == ninfer::OutputChannel::Reasoning) {
+                    append_delta(output, ninfer::OutputChannel::Reasoning, delta->text);
+                    continue;
+                }
+                if (delta->text.empty()) { continue; }
+                for (ninfer::OutputEvent& tool_event : impl_->tool_decoder.feed(delta->text)) {
+                    append_event(output, std::move(tool_event));
+                }
+            }
+        }
+        if (impl_->state.terminal) {
+            for (ninfer::OutputEvent& tool_event :
+                 impl_->tool_decoder.finish(impl_->preview_finish_reason)) {
+                append_event(output, std::move(tool_event));
+            }
+        }
+        std::vector<GeneratedToolCall> calls = impl_->tool_decoder.take_tool_calls();
+        impl_->committed_tool_calls.insert(impl_->committed_tool_calls.end(),
+                                           std::make_move_iterator(calls.begin()),
+                                           std::make_move_iterator(calls.end()));
+    } else {
+        output = std::move(raw_output);
+    }
+
+    if (impl_->grammar != nullptr) { impl_->grammar->confirm(); }
     return output;
+}
+
+void OutputSession::discard_preview() {
+    if (impl_ == nullptr) { return; }
+    // `state` is untouched until commit_preview; drop this round's preview without appending.
+    impl_->preview_output.clear();
+    impl_->preview_ready = false;
+    // Failed output/model commits roll back grammar tokens accepted tentatively in preview.
+    if (impl_->grammar != nullptr) { impl_->grammar->discard(); }
+}
+
+bool OutputSession::constrained() const noexcept { return impl_ != nullptr && impl_->grammar != nullptr; }
+
+std::size_t OutputSession::grammar_mask_words() const noexcept {
+    return impl_ != nullptr && impl_->grammar != nullptr ? impl_->grammar->mask_words() : 0;
+}
+
+std::uint32_t OutputSession::grammar_masks(std::span<const TokenId> drafts, std::span<std::uint32_t> words) {
+    if (impl_ == nullptr || impl_->grammar == nullptr) {
+        throw std::logic_error("mask requested for unconstrained output");
+    }
+    return impl_->grammar->masks(drafts, words);
+}
+
+std::optional<std::string> OutputSession::output_error() const noexcept {
+    if (impl_ == nullptr) { return std::nullopt; }
+    if (impl_->output_error) { return impl_->output_error; }
+    return impl_->tool_decoder.error();
+}
+
+std::vector<GeneratedToolCall> OutputSession::take_tool_calls() {
+    if (impl_ == nullptr) { return {}; }
+    std::vector<GeneratedToolCall> calls = std::move(impl_->committed_tool_calls);
+    impl_->committed_tool_calls.clear();
+    return calls;
+}
+
+const ninfer::ToolCallOutputContract& OutputSession::tool_contract() const noexcept {
+    static const ninfer::ToolCallOutputContract empty;
+    return impl_ != nullptr ? impl_->state.tool_contract : empty;
+}
+
+bool OutputSession::tool_enabled() const noexcept {
+    return impl_ != nullptr && impl_->state.tool_enabled;
 }
 
 std::uint32_t OutputSession::reasoning_tokens() const {
@@ -696,6 +844,8 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
     checked_token_count(data->token_ids.size());
     data->block_hashes = ninfer::prefix_cache::chain_block_hashes(data->token_ids);
     data->starts_in_reasoning = options.add_generation_prompt && options.enable_thinking;
+    // Retain tools so `make_output_session` builds the SAME tool contract used to render.
+    data->tool_jsons = options.tool_jsons;
     return PreparedPrompt(std::move(data));
 }
 
@@ -734,15 +884,77 @@ MediaCacheSummary Frontend::media_cache_summary() const { return {}; }
 
 OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
                                             const StopPolicy& caller_stop,
-                                            const OutputOptions& output) const {
+                                            const OutputOptions& output,
+                                            const ninfer::ToolChoice& tool_choice,
+                                            const ninfer::OutputConstraint& constraint) const {
     if (prompt.data_ == nullptr) { throw std::invalid_argument("prepared prompt is empty"); }
     if (impl_ == nullptr || !impl_->tokenizer) {
         throw std::logic_error("qwen4_exp frontend has no loaded chat resources");
     }
     StopPolicy policy = merge_stop_policy(*impl_->tokenizer, caller_stop);
     if (output.raw) { policy.publish_stop_token = true; }
-    return OutputSession(std::make_unique<OutputSession::Impl>(
-        impl_->tokenizer, std::move(policy), output, prompt.data_->starts_in_reasoning));
+
+    // Build the strict tool contract from the SAME tool declarations used to render the prompt,
+    // retained on `PreparedPrompt`, plus `ToolChoice`. `raw=true` disables all grammar/tool
+    // construction; `OutputConstraint` is not ignored; `tool_choice=None` disables tool grammar.
+    ninfer::ToolCallOutputContract tool_contract;
+    const bool tool_choice_enabled = tool_choice.mode != ninfer::ToolChoiceMode::None;
+    bool tool_enabled = tool_choice_enabled;
+    if (tool_enabled) {
+        tool_contract.tools.reserve(prompt.data_->tool_jsons.size());
+        for (const std::string& tool_json : prompt.data_->tool_jsons) {
+            ninfer::ToolDeclaration declaration = parse_tool_declaration(tool_json);
+            if (!declaration.name.empty()) { tool_contract.tools.push_back(std::move(declaration)); }
+        }
+        tool_contract.required = tool_choice.mode == ninfer::ToolChoiceMode::Required ||
+                                 tool_choice.mode == ninfer::ToolChoiceMode::Named;
+        tool_contract.parallel = tool_choice.parallel;
+        if (tool_choice.mode == ninfer::ToolChoiceMode::Named) {
+            tool_contract.allowed_names = std::vector<std::string>{tool_choice.name};
+        } else if (tool_choice.allowed_names) {
+            tool_contract.allowed_names = tool_choice.allowed_names;
+        }
+        // No declared tools -> nothing executable to constrain; keep scanner on but contract empty.
+        if (tool_contract.tools.empty() && !tool_contract.allowed_names) { tool_enabled = false; }
+    }
+
+    std::optional<ninfer::OutputConstraint> body_constraint;
+    if (constraint.kind != ninfer::OutputConstraintKind::None &&
+        constraint.kind != ninfer::OutputConstraintKind::ToolCall) {
+        body_constraint = constraint;
+    }
+
+    const bool emit_tool = !output.raw && tool_enabled;
+    ninfer::ToolCallOutputContract emitted_tool_contract =
+        emit_tool ? tool_contract : ninfer::ToolCallOutputContract{};
+    auto impl = std::make_unique<OutputSession::Impl>(impl_->tokenizer, std::move(policy), output,
+                                                      prompt.data_->starts_in_reasoning,
+                                                      std::move(tool_contract), emit_tool);
+    impl->state.tool_enabled = emit_tool;
+    impl->state.tool_contract = std::move(emitted_tool_contract);
+
+    if (!output.raw && (tool_enabled || body_constraint.has_value() ||
+                        constraint.kind == ninfer::OutputConstraintKind::ToolCall)) {
+        std::vector<std::string> vocabulary;
+        vocabulary.reserve(kTokenDomain);
+        for (std::size_t id = 0; id < kTokenDomain; ++id) {
+            vocabulary.push_back(impl_->tokenizer->decode_token_bytes(static_cast<int>(id), false));
+        }
+        std::vector<std::int32_t> eos;
+        for (const int token : impl->policy.token_ids) {
+            if (impl->tokenizer->is_valid_token(token)) { eos.push_back(token); }
+        }
+        for (const int token : impl->tokenizer->default_stop_token_ids()) {
+            if (impl->tokenizer->is_valid_token(token)) { eos.push_back(token); }
+        }
+        ninfer::text::GrammarCompiler grammar_compiler(std::move(vocabulary), std::move(eos),
+                                                        4 * 1024 * 1024);
+        const bool reasoning = prompt.data_->starts_in_reasoning && !output.raw;
+        impl->grammar = ninfer::qwen_frontend::qwen_tool_grammar(
+            grammar_compiler, impl->state.tool_contract, reasoning ? kThinkClose : std::string_view{}, "",
+            body_constraint);
+    }
+    return OutputSession(std::move(impl));
 }
 
 const StopPolicy& Frontend::default_stop_policy() const noexcept {

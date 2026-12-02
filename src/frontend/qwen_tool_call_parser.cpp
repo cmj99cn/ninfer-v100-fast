@@ -108,6 +108,19 @@ std::size_t name_end(std::string_view text, std::size_t begin, bool stop_at_colo
     return end;
 }
 
+// A value that ends the text without a `</parameter>` closer is bounded by whichever structural
+// marker comes next (the next parameter, the function/tool closers) or by end of text.
+std::size_t next_structural(std::string_view text, std::size_t begin) {
+    static constexpr std::array<std::string_view, 4> kMarkers{"<parameter=", "</parameter",
+                                                              "</function", "</tool_call"};
+    std::size_t best = text.size();
+    for (std::string_view marker : kMarkers) {
+        const std::size_t found = text.find(marker, begin);
+        if (found != std::string_view::npos && found < best) { best = found; }
+    }
+    return best;
+}
+
 std::string_view unwrap_value(std::string_view raw) {
     std::string_view value = trim(raw);
     const std::size_t nested = value.find("</");
@@ -132,10 +145,14 @@ public:
 
         while (pos_ < text_.size()) {
             skip_space();
+            if (pos_ >= text_.size()) { break; }
             if (!starts(kToolOpen)) { return {}; }
             pos_ += kToolOpen.size();
             if (!parse_call()) { return {}; }
             skip_space();
+            // A call that reaches end of text without a `</tool_call>` is still returned; the
+            // dialect stops after the last value when the model ends its turn.
+            if (pos_ >= text_.size()) { break; }
             if (!starts(kToolClose)) { return {}; }
             pos_ += kToolClose.size();
         }
@@ -170,6 +187,7 @@ private:
         call.name = tool != nullptr ? tool->name : candidate;
         bool first = true;
         bool closed = false;
+        bool saw_parameter = false;
 
         for (;;) {
             skip_space();
@@ -195,13 +213,20 @@ private:
             } else {
                 return false;
             }
+            saw_parameter = true;
 
-            const std::size_t value_end = text_.find(kParamEnd, pos_);
-            if (value_end == std::string::npos) { return false; }
+            // The emitted dialect may omit the `</parameter>` closer entirely; in that case the
+            // value ends at the next structural marker or at end of text.
+            const std::size_t closer = text_.find(kParamEnd, pos_);
+            const bool has_closer     = closer != std::string::npos;
+            const std::size_t value_end = has_closer ? closer : next_structural(text_, pos_);
             const std::string_view raw = std::string_view(text_).substr(pos_, value_end - pos_);
-            pos_ = value_end + kParamEnd.size();
-            if (pos_ < text_.size() && text_[pos_] == '=') { ++pos_; }
-            if (pos_ < text_.size() && text_[pos_] == '>') { ++pos_; }
+            pos_ = value_end;
+            if (has_closer) {
+                pos_ += kParamEnd.size();
+                if (pos_ < text_.size() && text_[pos_] == '=') { ++pos_; }
+                if (pos_ < text_.size() && text_[pos_] == '>') { ++pos_; }
+            }
 
             const QwenToolValueContract* parameter = match_parameter(tool, parameter_name);
             if (contracts_.tools.empty() || parameter != nullptr) {
@@ -220,10 +245,11 @@ private:
             }
         }
 
-        if (!closed) {
-            out_.unterminated = true;
-            return false;
-        }
+        // An incomplete header with no parameter body stays ordinary text (see the incomplete-header
+        // oracle). Once a parameter has been seen, a missing closer is a truncated dialect call: keep
+        // the parsed call and flag it so the truncation policy can still drop it for output limits.
+        if (!closed && !saw_parameter) { return false; }
+        if (!closed) { out_.unterminated = true; }
         call.arguments_json = "{" + call.arguments_json + "}";
         out_.calls.push_back(std::move(call));
         return true;

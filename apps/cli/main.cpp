@@ -148,17 +148,19 @@ void print_metric(std::string_view label, std::string_view value) {
 
 class StreamingSink final : public ninfer::OutputSink {
 public:
-    void publish(ninfer::OutputDelta delta) override {
+    void publish(ninfer::OutputEvent event) override {
+        const auto* delta = std::get_if<ninfer::OutputDelta>(&event);
+        if (delta == nullptr) { return; } // structured tool events are not printed here
         std::ostream& output =
-            delta.channel == ninfer::OutputChannel::Reasoning ? std::cerr : std::cout;
-        output << delta.text;
+            delta->channel == ninfer::OutputChannel::Reasoning ? std::cerr : std::cout;
+        output << delta->text;
         output.flush();
-        if (delta.channel == ninfer::OutputChannel::Reasoning) {
-            reasoning_seen_ = reasoning_seen_ || !delta.text.empty();
-            if (!delta.text.empty()) { reasoning_ends_in_newline_ = delta.text.back() == '\n'; }
+        if (delta->channel == ninfer::OutputChannel::Reasoning) {
+            reasoning_seen_ = reasoning_seen_ || !delta->text.empty();
+            if (!delta->text.empty()) { reasoning_ends_in_newline_ = delta->text.back() == '\n'; }
         } else {
-            content_seen_ = content_seen_ || !delta.text.empty();
-            if (!delta.text.empty()) { content_ends_in_newline_ = delta.text.back() == '\n'; }
+            content_seen_ = content_seen_ || !delta->text.empty();
+            if (!delta->text.empty()) { content_ends_in_newline_ = delta->text.back() == '\n'; }
         }
     }
 

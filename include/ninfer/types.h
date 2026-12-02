@@ -12,6 +12,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace ninfer {
@@ -325,10 +326,44 @@ struct OutputOptions {
     bool preserve_special_tokens = false;
 };
 
+// Kind of an output constraint. `source`/`choices` are owning payloads; unused kinds are carried
+// verbatim. `OutputConstraintKind::None` disables any constraint. Tool-call structure is checked by
+// the strict core scanner independently of grammar.
+enum class OutputConstraintKind : std::uint8_t { None, ToolCall, Grammar, JsonObject, JsonSchema, Choice, Regex };
+
+// Constrains generated content. `source`/`choices` are owning payloads; unused kinds are carried
+// verbatim.
+struct OutputConstraint {
+    OutputConstraintKind kind = OutputConstraintKind::None;
+    std::string source;
+    std::vector<std::string> choices;
+
+    [[nodiscard]] static OutputConstraint none() { return {}; }
+    [[nodiscard]] static OutputConstraint tool_call() { return {OutputConstraintKind::ToolCall, {}, {}}; }
+
+    bool operator==(const OutputConstraint&) const = default;
+};
+
+// Model-origin tool selection for one generation. Declarations live in `PromptOptions::tool_jsons`.
+// `None` disables tool construction; `Required` requires a tool call; `Named` selects a single tool;
+// `allowed_names` restricts the executable set; `parallel=false` forbids more than one call.
+enum class ToolChoiceMode : std::uint8_t { Auto, None, Required, Named };
+
+struct ToolChoice {
+    ToolChoiceMode mode = ToolChoiceMode::Auto;
+    std::string name;                              // selected tool for `Named`
+    std::optional<std::vector<std::string>> allowed_names;
+    bool parallel = true;
+
+    bool operator==(const ToolChoice&) const = default;
+};
+
 struct RequestOptions {
     ExecutionOptions execution;
     StopPolicy stop;
     OutputOptions output;
+    ToolChoice tool_choice;
+    OutputConstraint constraint;
 };
 
 enum class MediaKind : std::uint8_t {
@@ -347,6 +382,42 @@ struct ToolCall {
     std::string id;
     std::string name;
     std::string arguments_json;
+};
+
+// Lifecycle of a model-origin tool call. `Incomplete` output is an unmodified JSON prefix, not an
+// executable call; protocol adapters own wire identifiers and incomplete-result projection.
+enum class ToolCallStatus : std::uint8_t { InProgress, Complete, Incomplete };
+
+// Model-origin structured tool output. Not a wire-format `ToolCall` (no id); adapters own ids.
+struct GeneratedToolCall {
+    std::string name;
+    std::string arguments_json;
+    ToolCallStatus status = ToolCallStatus::Complete;
+
+    bool operator==(const GeneratedToolCall&) const = default;
+};
+
+// One declared tool exposed to the model, retained verbatim for contract checking.
+struct ToolDeclaration {
+    std::string name;
+    std::string description;
+    std::string parameters_json;   // JSON Schema object text; empty means unconstrained
+    std::string definition_json;   // normalized full tool object as rendered to the template
+    bool strict = false;
+
+    bool operator==(const ToolDeclaration&) const = default;
+};
+
+// Tool contract shared by prompt rendering, the strict core scanner and (when built) tool grammar.
+// `tools` are declared tools; `allowed_names`, when set, restricts executable names; `required`
+// requires a tool call; `parallel=false` forbids more than one call.
+struct ToolCallOutputContract {
+    std::vector<ToolDeclaration> tools;
+    bool required = false;
+    std::optional<std::vector<std::string>> allowed_names;
+    bool parallel = true;
+
+    bool operator==(const ToolCallOutputContract&) const = default;
 };
 
 // Wire-independent conversation authority. Protocol adapters preserve these roles and their
@@ -431,6 +502,11 @@ enum class RequestErrorKind : std::uint8_t {
     Unavailable,
 };
 
+class OutputError final : public std::runtime_error {
+public:
+    explicit OutputError(std::string message) : std::runtime_error(std::move(message)) {}
+};
+
 class RequestError final : public std::invalid_argument {
 public:
     RequestError(RequestErrorKind kind, std::string message)
@@ -495,10 +571,32 @@ struct OutputDelta {
     std::string text;
 };
 
+// Structured streaming event emitted by a target output session. `OutputDelta` carries channel
+// text; the `ToolCall*` alternatives carry one model-origin tool call's lifecycle. Append-only:
+// `ToolArgumentsDelta::text` pieces concatenate to the final `arguments_json`.
+struct ToolCallStart {
+    std::uint32_t index = 0;
+    std::string name;
+};
+
+struct ToolArgumentsDelta {
+    std::uint32_t index = 0;
+    std::string text;
+    // A complete parameter value has been decoded; protocols buffering parameters can flush here.
+    bool parameter_complete = false;
+};
+
+struct ToolCallEnd {
+    std::uint32_t index   = 0;
+    ToolCallStatus status = ToolCallStatus::Complete;
+};
+
+using OutputEvent = std::variant<OutputDelta, ToolCallStart, ToolArgumentsDelta, ToolCallEnd>;
+
 class OutputSink {
 public:
-    virtual ~OutputSink()                   = default;
-    virtual void publish(OutputDelta delta) = 0;
+    virtual ~OutputSink()                  = default;
+    virtual void publish(OutputEvent event) = 0;
 };
 
 class CancellationView {
@@ -596,6 +694,10 @@ struct GenerationResult {
     PrefixReusePath prefix_reuse_path  = PrefixReusePath::FullReset;
     PrefixReuseReason prefix_reuse_reason = PrefixReuseReason::None;
     PrefixDivergence prefix_divergence;
+    // Structured model-origin tool calls collected by the core output session; only
+    // `ToolCallStatus::Complete` entries are executable. `tool_calls` is drained from the session
+    // independently of `content`; serve must not rescan `content`.
+    std::vector<GeneratedToolCall> tool_calls;
     GenerationTimings timings;
     SpeculativeStats speculative;
 };

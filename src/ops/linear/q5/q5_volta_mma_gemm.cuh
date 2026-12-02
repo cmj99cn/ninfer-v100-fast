@@ -204,7 +204,9 @@ __global__ __launch_bounds__(Q5VoltaMmaSchedule::kThreads, 8) void q5_volta_mma_
                 if constexpr (kAddResidual) { v += __bfloat162float(out[o]); }
                 out[o] = __float2bfloat16(v);
             } else {
-                atomicAdd(&partial[static_cast<std::int64_t>(t0 + row_t) * n + col_n], d[l]);
+                const std::int64_t index = static_cast<std::int64_t>(blockIdx.y) * n * t +
+                                           static_cast<std::int64_t>(t0 + row_t) * n + col_n;
+                partial[index] = d[l];
             }
         }
     }
@@ -213,15 +215,19 @@ __global__ __launch_bounds__(Q5VoltaMmaSchedule::kThreads, 8) void q5_volta_mma_
 // `out` is the linear_add residual: read as C and written back as D, matching the beta=1
 // epilogue the CUTLASS route uses. With kAddResidual false this is a plain narrowing store.
 template <bool kAddResidual>
-__global__ void q5_volta_mma_narrow_kernel(const float* __restrict__ partial,
+__global__ void q5_volta_mma_reduce_kernel(const float* __restrict__ partial,
                                            __nv_bfloat16* __restrict__ out, int n, int t,
-                                           int out_ld) {
+                                           int out_ld, int splits) {
     const std::int64_t i = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= static_cast<std::int64_t>(n) * t) { return; }
+    float sum = 0.0F;
+    for (int split = 0; split < splits; ++split) {
+        sum += partial[static_cast<std::int64_t>(split) * n * t + i];
+    }
     const int col = static_cast<int>(i / n);
     const int row = static_cast<int>(i % n);
     const std::int64_t o = static_cast<std::int64_t>(col) * out_ld + row;
-    float v = partial[i];
+    float v = sum;
     if constexpr (kAddResidual) { v += __bfloat162float(out[o]); }
     out[o] = __float2bfloat16(v);
 }

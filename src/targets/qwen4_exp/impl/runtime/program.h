@@ -120,14 +120,18 @@ public:
     [[nodiscard]] runtime::PrefillStepResult start_prefill_lane(std::uint32_t lane,
                                                                  PreparedPrompt&& prompt,
                                                                  RequestPlan&& plan,
-                                                                 runtime::TransientRegion transient);
-    [[nodiscard]] runtime::PrefillStepResult advance_prefill_lane(std::uint32_t lane);
+                                                                 runtime::TransientRegion transient,
+                                                                 runtime::GrammarMask grammar_mask = {});
+    [[nodiscard]] runtime::PrefillStepResult advance_prefill_lane(std::uint32_t lane,
+                                                                  runtime::GrammarMask grammar_mask = {});
     [[nodiscard]] runtime::BatchedGeneratedRound
     decode_batch(std::span<const std::uint32_t> lanes,
-                 std::span<const runtime::RoundBudget> budgets);
+                 std::span<const runtime::RoundBudget> budgets,
+                 std::span<const runtime::GrammarMask> grammar_masks = {});
     [[nodiscard]] runtime::MixedBatchResult
     decode_mixed_batch(std::span<const std::uint32_t> lanes,
-                       std::span<const runtime::RoundBudget> budgets, std::uint32_t owner_lane);
+                       std::span<const runtime::RoundBudget> budgets, std::uint32_t owner_lane,
+                       std::span<const runtime::GrammarMask> grammar_masks = {});
     [[nodiscard]] bool supports_mixed_unit() const noexcept;
     [[nodiscard]] bool mixed_owner_eligible(std::uint32_t lane) const noexcept;
     void resolve_prefill_lane(std::uint32_t lane, bool terminal);
@@ -135,6 +139,7 @@ public:
                                std::span<const std::uint32_t> accepted_tokens,
                                std::span<const std::uint8_t> terminal,
                                std::span<const std::uint8_t> cancelled);
+    void discard_pending_batch(std::span<const std::uint32_t> lanes) noexcept;
     void abort_lane(std::uint32_t lane) noexcept;
     [[nodiscard]] bool has_retained_lane(std::uint32_t lane) const noexcept;
     void evict_retained_lane(std::uint32_t lane) noexcept;
@@ -174,7 +179,8 @@ private:
                                       std::uint32_t reuse_base,
                                       std::uint64_t manifest_id);
     void release_retained(std::uint32_t lane) noexcept;
-    void prefill_chunk(LaneState& state, std::uint32_t begin, std::uint32_t count);
+    void prefill_chunk(LaneState& state, std::uint32_t begin, std::uint32_t count,
+                       runtime::GrammarMask grammar_mask = {});
     void setup_dflash2();
     void setup_prefix_cache();
     void dflash2_capture_committed(std::uint32_t start_position, std::int32_t count);

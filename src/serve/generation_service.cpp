@@ -184,6 +184,15 @@ ninfer::OwnedMedia acquire_media(const ContentPart& part, Clock::time_point dead
     throw ApiException(request_error_to_api_error(exception));
 }
 
+[[noreturn]] void throw_output_error(const ninfer::OutputError& exception) {
+    ApiError error;
+    error.status = 400;
+    error.param = "messages";
+    error.code = "invalid_tool_output";
+    error.message = exception.what();
+    throw ApiException(std::move(error));
+}
+
 void check_preparation_control(Clock::time_point deadline,
                                const std::function<bool()>& is_cancelled) {
     if (is_cancelled && is_cancelled()) { throw_preparation_cancelled(); }
@@ -198,13 +207,17 @@ public:
     ServiceOutputSink(const StreamSink& sink, bool filter_tool_calls)
         : sink_(&sink), filter_tool_calls_(filter_tool_calls) {}
 
-    void publish(ninfer::OutputDelta delta) override {
-        if (delta.text.empty()) { return; }
-        if (delta.channel == ninfer::OutputChannel::Reasoning) {
-            if (sink_->on_reasoning) { sink_->on_reasoning(delta.text); }
+    void publish(ninfer::OutputEvent event) override {
+        // Structured tool events are projected by serving in a later change; here only channel text
+        // streams. Core tool-call markup is never re-scanned from OutputDelta.
+        const auto* delta = std::get_if<ninfer::OutputDelta>(&event);
+        if (delta == nullptr) { return; }
+        if (delta->text.empty()) { return; }
+        if (delta->channel == ninfer::OutputChannel::Reasoning) {
+            if (sink_->on_reasoning) { sink_->on_reasoning(delta->text); }
         } else {
             std::string visible =
-                filter_tool_calls_ ? tool_filter_.feed(delta.text) : std::move(delta.text);
+                filter_tool_calls_ ? tool_filter_.feed(delta->text) : delta->text;
             publish_content(visible);
         }
     }
@@ -378,7 +391,6 @@ PreparedRequest GenerationService::prepare(const GenerationRequest& request,
     prepared.include_usage                 = request.include_usage;
     prepared.tool_capable                  = request.uses_tools() || request.has_tool_history();
     prepared.tool_name_max_length          = request.tool_name_max_length;
-    prepared.tool_argument_types           = build_tool_argument_type_contracts(request);
     const ResolvedPromptSemantics semantics =
         resolve_prompt_semantics(request, options_, prompt_capabilities_);
     prepared.enable_thinking                   = semantics.enable_thinking;
@@ -483,7 +495,9 @@ GenerationOutcome GenerationService::run(PreparedRequest& prepared, const Stream
     try {
         result = pool_ != nullptr ? prepared.pooled_generation.wait(public_sink, cancellation)
                                   : prepared.generation.wait(public_sink, cancellation);
-    } catch (const ninfer::RequestError& exception) { throw_request_error(exception); }
+    } catch (const ninfer::RequestError& exception) {
+        throw_request_error(exception);
+    } catch (const ninfer::OutputError& exception) { throw_output_error(exception); }
     GenerationOutcome outcome;
     outcome.text              = std::move(result.content);
     outcome.reasoning         = std::move(result.reasoning);
@@ -518,18 +532,22 @@ GenerationOutcome GenerationService::run(PreparedRequest& prepared, const Stream
     bool is_tool_call_response = false;
     bool truncated_tool_call   = false;
     if (prepared.tool_capable) {
-        // An output/context-limit finish can cut the generation off inside a <tool_call>. That
-        // dangling call is not a usable response and must not leak its raw syntax into content,
-        // so it is dropped rather than flushed back as ordinary text.
-        const bool truncated = outcome.finish_reason == ninfer::FinishReason::OutputLimit ||
-                               outcome.finish_reason == ninfer::FinishReason::ContextCapacity;
-        ParsedToolCallOutput parsed =
-            parse_qwen_tool_call_output(outcome.text, prepared.tool_name_max_length,
-                                        prepared.tool_argument_types, truncated);
-        outcome.text          = std::move(parsed.content);
-        is_tool_call_response = parsed.is_tool_call_response;
-        truncated_tool_call   = parsed.unterminated_tool_call;
-        if (is_tool_call_response) { outcome.tool_calls = std::move(parsed.tool_calls); }
+        // Consume core-origin structured tool calls. The core strict scanner already stripped
+        // `<tool_call>` markup from `outcome.text`; serve NEVER rescans raw output. Only
+        // `ToolCallStatus::Complete` entries are executable; `Incomplete` (e.g. truncated under
+        // output/context limit or StopString) is not emitted as a tool and flags truncation.
+        for (const ninfer::GeneratedToolCall& call : result.tool_calls) {
+            if (call.status == ninfer::ToolCallStatus::Complete) {
+                outcome.tool_calls.push_back(ninfer::serve::ToolCall{
+                    .id             = new_tool_call_id(),
+                    .name           = call.name,
+                    .arguments_json = call.arguments_json,
+                });
+                is_tool_call_response = true;
+            } else if (call.status == ninfer::ToolCallStatus::Incomplete) {
+                truncated_tool_call = true;
+            }
+        }
     }
     if (output_sink) {
         const ToolCallTerminal terminal = (is_tool_call_response || truncated_tool_call)

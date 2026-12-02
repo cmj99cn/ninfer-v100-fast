@@ -109,6 +109,9 @@ struct PreparedPromptData {
     std::vector<VisionItem> vision_items;
     PromptIdentity identity;
     bool starts_in_reasoning = false;
+    // Tool declarations used to render the prompt, retained verbatim for the SAME strict tool
+    // contract in `make_output_session`. Empty for `prepare_tokens` without explicit declarations.
+    std::vector<std::string> tool_jsons;
     // Content-addressed prefix-cache keys: one chained lookup hash per complete 64-token block of
     // token_ids, plus the matching per-block media key (0 without Vision). Empty when the prompt has
     // fewer than one full block. Computed by the frontend; the engine never re-derives them.

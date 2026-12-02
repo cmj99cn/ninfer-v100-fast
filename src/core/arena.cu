@@ -91,6 +91,14 @@ void DeviceBuffer::fill(int byte_value) {
     }
 }
 
+void DeviceBuffer::fill_async(int byte_value, cudaStream_t stream) {
+    if (bytes == 0) { return; }
+    const cudaError_t err = cudaMemsetAsync(p, byte_value, bytes, stream);
+    if (err != cudaSuccess) {
+        throw std::runtime_error(cuda_error_message("cudaMemsetAsync failed", err));
+    }
+}
+
 void DeviceBuffer::copy_from_host(const void* source, std::size_t count, std::size_t byte_offset) {
     require_range(byte_offset, count, "host-to-device copy");
     if (count == 0) { return; }

@@ -6,6 +6,7 @@
 #include "core/device.h"
 #include "core/dtype.h"
 #include "ops/common/tp_mailbox.h"
+#include "ops/common/tp_peer_access.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -88,6 +89,26 @@ void require_comms(const ExecutionContext& ec, const CollectiveComms& comms, con
     require(comms.count() == ec.tp, std::string(op) + ": communicator count does not match tp");
 }
 
+// NCCL's P2P transport writes a peer's receive buffer directly. Stream-ordered staging comes from
+// each device's default memory pool, whose allocations are not peer-visible until the pool is
+// granted access; without this the large send/recv collectives fault with cudaErrorIllegalAddress.
+void enable_staging_pool_peer_access(const ExecutionContext& ec) {
+    std::array<int, kMaximumDevices> devices{};
+    std::array<cudaMemAccessDesc, kMaximumDevices> descriptors{};
+    for (int rank = 0; rank < ec.tp; ++rank) devices[rank] = ec.dev[rank]->device;
+    for (int rank = 0; rank < ec.tp; ++rank) {
+        cudaMemPool_t pool = nullptr;
+        cuda_check(cudaDeviceGetDefaultMemPool(&pool, ec.dev[rank]->device),
+                   "cudaDeviceGetDefaultMemPool");
+        const std::size_t count = detail::staging_pool_access_descriptors(
+            rank, ec.tp, devices, detail::cuda_peer_accessible, descriptors.data());
+        if (count != 0) {
+            cuda_check(cudaMemPoolSetAccess(pool, descriptors.data(), count),
+                       "cudaMemPoolSetAccess");
+        }
+    }
+}
+
 std::size_t element_count(const Tensor& tensor) {
     return tensor.bytes() / dtype_size(tensor.dtype);
 }
@@ -106,6 +127,15 @@ bool same_shape(const Tensor& a, const Tensor& b) {
 }
 
 } // namespace
+
+namespace detail {
+
+bool cuda_peer_accessible(int device, int peer) noexcept {
+    int capable = 0;
+    return cudaDeviceCanAccessPeer(&capable, device, peer) == cudaSuccess && capable == 1;
+}
+
+} // namespace detail
 
 CollectiveComms::CollectiveComms(const ExecutionContext& execution) : tp_(execution.tp) {
     require(tp_ >= 1 && tp_ <= static_cast<int>(kMaximumDevices),
@@ -128,9 +158,12 @@ CollectiveComms::CollectiveComms(const ExecutionContext& execution) : tp_(execut
         throw std::runtime_error(std::string("ncclCommInitAll: ") + ncclGetErrorString(init));
     }
     for (int rank = 0; rank < tp_; ++rank) comms_[rank] = comms[rank];
+    detail::NcclCommGuard cleanup(comms_, tp_);
+    enable_staging_pool_peer_access(execution);
     // The mailbox probe self-checks and races NCCL on a decode-sized message; any failure leaves
     // the NCCL path in charge.
     mailbox_ = detail::TpMailboxPlan::create(execution, comms_);
+    cleanup.release();
 }
 
 CollectiveComms::~CollectiveComms() {

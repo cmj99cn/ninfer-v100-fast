@@ -732,11 +732,12 @@ bool ProgramImplCore::restore_prefix(std::uint32_t lane, const PreparedPromptDat
     }
 }
 
-void ProgramImplCore::prefill_chunk(LaneState& state, std::uint32_t begin, std::uint32_t count) {
+void ProgramImplCore::prefill_chunk(LaneState& state, std::uint32_t begin, std::uint32_t count,
+                                    runtime::GrammarMask grammar_mask) {
     const std::span<const TokenId> chunk{state.context.prompt_tokens.data() + begin, count};
     const std::uint32_t base = states_[0]->next_position();
     last_stage_capture() = &logits_capture_;
-    const TokenId sampled = trunk_->prefill(chunk);
+    const TokenId sampled = trunk_->prefill(chunk, grammar_mask);
     if (begin + count == state.context.prompt_tokens.size()) {
         state.context.next_input = sampled;
     }
@@ -869,7 +870,8 @@ runtime::AdmissionResources ProgramImplCore::admission_cache_residue() const noe
 runtime::PrefillStepResult ProgramImplCore::start_prefill_lane(std::uint32_t lane,
                                                                 PreparedPrompt&& prompt,
                                                                 RequestPlan&& plan,
-                                                                runtime::TransientRegion transient) {
+                                                                runtime::TransientRegion transient,
+                                                                runtime::GrammarMask grammar_mask) {
     if (lane >= plan_->max_concurrency) {
         throw std::invalid_argument("qwen4_exp prefill lane is outside the finalized concurrency");
     }
@@ -891,7 +893,7 @@ runtime::PrefillStepResult ProgramImplCore::start_prefill_lane(std::uint32_t lan
     for (int rank = 0; rank < execution_.tp; ++rank) {
         states_[static_cast<std::size_t>(rank)]->reset();
     }
-    if (graph_ != nullptr && !graph_->ready() &&
+    if (graph_ != nullptr && !graph_->ready() && !grammar_mask.active() &&
         graph_warm_steps_ >= kGraphCaptureWarmSteps) {
         for (int rank = 0; rank < execution_.tp; ++rank) {
             const auto& model = *models_[static_cast<std::size_t>(rank)];
@@ -925,7 +927,7 @@ runtime::PrefillStepResult ProgramImplCore::start_prefill_lane(std::uint32_t lan
     const std::uint32_t prefill_base = states_[0]->next_position();
     last_stage_capture() = &logits_capture_;
     const TokenId sampled =
-        trunk_->prefill(std::span<const TokenId>{tokens.data() + base, chunk});
+        trunk_->prefill(std::span<const TokenId>{tokens.data() + base, chunk}, grammar_mask);
     const double prefill_seconds =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - prefill_start).count();
     if (dflash2_drafter_ != nullptr) {
@@ -970,7 +972,8 @@ runtime::PrefillStepResult ProgramImplCore::start_prefill_lane(std::uint32_t lan
     return result;
 }
 
-runtime::PrefillStepResult ProgramImplCore::advance_prefill_lane(std::uint32_t lane) {
+runtime::PrefillStepResult ProgramImplCore::advance_prefill_lane(std::uint32_t lane,
+                                                                 runtime::GrammarMask grammar_mask) {
     if (lane >= plan_->max_concurrency) {
         throw std::invalid_argument("qwen4_exp prefill lane is outside the finalized concurrency");
     }
@@ -983,7 +986,7 @@ runtime::PrefillStepResult ProgramImplCore::advance_prefill_lane(std::uint32_t l
         static_cast<std::uint32_t>(state.context.prompt_tokens.size()) - state.context.processed_prompt_tokens;
     const std::uint32_t chunk = std::min(plan_->prefill_chunk, remaining);
     const auto prefill_start = std::chrono::steady_clock::now();
-    prefill_chunk(state, state.context.processed_prompt_tokens, chunk);
+    prefill_chunk(state, state.context.processed_prompt_tokens, chunk, std::move(grammar_mask));
     state.timings.prefill_seconds +=
         std::chrono::duration<double>(std::chrono::steady_clock::now() - prefill_start).count();
     state.context.processed_prompt_tokens += chunk;
@@ -1189,9 +1192,13 @@ TokenId ProgramImplCore::decode_dflash2(LaneState& state, const runtime::RoundBu
 }
 
 runtime::BatchedGeneratedRound ProgramImplCore::decode_batch(
-    std::span<const std::uint32_t> lanes, std::span<const runtime::RoundBudget> budgets) {
+    std::span<const std::uint32_t> lanes, std::span<const runtime::RoundBudget> budgets,
+    std::span<const runtime::GrammarMask> grammar_masks) {
     if (lanes.size() != budgets.size()) {
         throw std::logic_error("qwen4_exp decode batch membership and budgets differ");
+    }
+    if (!grammar_masks.empty() && grammar_masks.size() != lanes.size()) {
+        throw std::logic_error("qwen4_exp grammar mask rows differ from decode batch membership");
     }
 
     for (const std::uint32_t lane : lanes) {
@@ -1210,10 +1217,19 @@ runtime::BatchedGeneratedRound ProgramImplCore::decode_batch(
         const std::uint32_t lane = lanes[index];
         LaneState& state         = lanes_[lane];
         const runtime::RoundBudget& budget = budgets[index];
+        const runtime::GrammarMask empty_mask{};
+        const runtime::GrammarMask& grammar_mask =
+            grammar_masks.empty() ? empty_mask : grammar_masks[index];
+        const bool grammar_constrained = grammar_mask.active();
         const auto decode_start  = std::chrono::steady_clock::now();
         const std::size_t tokens_before = round_tokens_.size();
         TokenId token = 0;
-        if (dflash2_drafter_ != nullptr) {
+        if (grammar_constrained) {
+            token = trunk_->decode(state.context.next_input, grammar_mask);
+            state.last_round_token     = token;
+            state.has_last_round_token = true;
+            round_tokens_.push_back(token);
+        } else if (dflash2_drafter_ != nullptr) {
             std::vector<TokenId> committed;
             token = decode_dflash2(state, budget, committed);
             for (const TokenId emitted : committed) {
@@ -1339,8 +1355,17 @@ runtime::BatchedGeneratedRound ProgramImplCore::decode_batch(
 runtime::MixedBatchResult
 ProgramImplCore::decode_mixed_batch(std::span<const std::uint32_t> lanes,
                                     std::span<const runtime::RoundBudget> budgets,
-                                    std::uint32_t owner_lane) {
-    (void)lanes;
+                                    std::uint32_t owner_lane,
+                                    std::span<const runtime::GrammarMask> grammar_masks) {
+    // The per-lane grammar masks are part of the contract. On a mixed unit a grammar-constrained
+    // lane's token must come from masked argmax before sampling, exactly as `decode_batch` routes
+    // grammar lanes through `TextTrunk::decode(token, grammar_mask)`; inactive masks are
+    // unconstrained. This target never plans a mixed frame (`supports_mixed_unit()` is false and
+    // `mixed_owner_eligible()` is false, serving one active lane), so this path is not reachable
+    // through `ConcurrentExecutor`; we still validate and reject rather than silently drop masks.
+    if (!grammar_masks.empty() && grammar_masks.size() != lanes.size()) {
+        throw std::invalid_argument("qwen4_exp mixed grammar mask rows differ from decode membership");
+    }
     (void)budgets;
     (void)owner_lane;
     throw std::logic_error(
@@ -1392,6 +1417,10 @@ void ProgramImplCore::resolve_pending_batch(std::span<const std::uint32_t> lanes
             clear_lane(lane);
         }
     }
+}
+
+void ProgramImplCore::discard_pending_batch(std::span<const std::uint32_t> lanes) noexcept {
+    for (const std::uint32_t lane : lanes) { abort_lane(lane); }
 }
 
 void ProgramImplCore::abort_lane(std::uint32_t lane) noexcept {

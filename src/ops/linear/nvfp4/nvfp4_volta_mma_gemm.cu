@@ -22,8 +22,10 @@ int nvfp4_volta_mma_splits(std::int32_t n, std::int32_t k, std::int32_t t) noexc
 
 std::size_t nvfp4_volta_mma_workspace_bytes(std::int32_t n, std::int32_t k,
                                             std::int32_t t) noexcept {
-    if (nvfp4_volta_mma_splits(n, k, t) == 1) { return 0; }
-    return static_cast<std::size_t>(n) * static_cast<std::size_t>(t) * sizeof(float);
+    const int splits = nvfp4_volta_mma_splits(n, k, t);
+    if (splits == 1) { return 0; }
+    return static_cast<std::size_t>(splits) * static_cast<std::size_t>(n) *
+           static_cast<std::size_t>(t) * sizeof(float);
 }
 
 bool nvfp4_volta_mma_supported(std::int32_t n, std::int32_t k, std::int32_t t) noexcept {
@@ -63,12 +65,10 @@ void launch_nvfp4_volta_mma(const Tensor& x, const Weight& w, Tensor& out, Works
     // Sized from the effective split count (which may be an override), not the auto-computed one
     // -- they can disagree, and workspace_bytes(n,k,t) alone would then under-size against what
     // this specific launch actually needs.
-    const std::size_t workspace_bytes =
-        static_cast<std::size_t>(n) * static_cast<std::size_t>(t) * sizeof(float);
+    const std::size_t workspace_bytes = nvfp4_volta_mma_workspace_bytes(n, k, t);
     auto scope           = ws.scope();
     const DeviceSpan buf = ws.alloc_bytes(workspace_bytes);
     auto* partial        = static_cast<float*>(buf.data);
-    CUDA_CHECK(cudaMemsetAsync(partial, 0, workspace_bytes, stream));
 
     nvfp4_volta_mma_gemm_kernel<false><<<grid, S::kThreads, 0, stream>>>(
         codes, scales, static_cast<const __nv_bfloat16*>(x.data), partial, out_data, out_ld, n, k,
@@ -77,9 +77,9 @@ void launch_nvfp4_volta_mma(const Tensor& x, const Weight& w, Tensor& out, Works
 
     const std::int64_t count    = static_cast<std::int64_t>(n) * t;
     constexpr int kNarrowThreads = 256;
-    nvfp4_volta_mma_narrow_strided_kernel<<<
+    nvfp4_volta_mma_reduce_strided_kernel<<<
         static_cast<unsigned>((count + kNarrowThreads - 1) / kNarrowThreads), kNarrowThreads, 0,
-        stream>>>(partial, out_data, n, t, out_ld);
+        stream>>>(partial, out_data, n, t, out_ld, splits);
     CUDA_CHECK(cudaGetLastError());
 }
 

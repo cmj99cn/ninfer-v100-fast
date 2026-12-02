@@ -145,6 +145,7 @@ target_include_directories(ninfer_nccl INTERFACE ${NINFER_NCCL_INCLUDE_DIR})
 target_link_libraries(ninfer_nccl INTERFACE ${NINFER_NCCL_LIBRARY})
 
 # --- Subdirectories ----------------------------------------------------------
+add_subdirectory(third_party/xgrammar)
 add_subdirectory(src)
 if(NINFER_BUILD_APPS)
   add_subdirectory(apps)

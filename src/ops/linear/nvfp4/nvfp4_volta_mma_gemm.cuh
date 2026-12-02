@@ -203,20 +203,26 @@ __global__ __launch_bounds__(Nvfp4VoltaMmaSchedule::kThreads, 8) void nvfp4_volt
                 out[static_cast<std::int64_t>(t0 + row_t) * out_ld + col_n] =
                     __float2bfloat16(d[l]);
             } else {
-                atomicAdd(&partial[static_cast<std::int64_t>(t0 + row_t) * n + col_n], d[l]);
+                const std::int64_t index = static_cast<std::int64_t>(blockIdx.y) * n * t +
+                                           static_cast<std::int64_t>(t0 + row_t) * n + col_n;
+                partial[index] = d[l];
             }
         }
     }
 }
 
-__global__ void nvfp4_volta_mma_narrow_strided_kernel(const float* __restrict__ partial,
-                                                       __nv_bfloat16* __restrict__ out, int n,
-                                                       int t, int out_ld) {
+__global__ void nvfp4_volta_mma_reduce_strided_kernel(const float* __restrict__ partial,
+                                                      __nv_bfloat16* __restrict__ out, int n, int t,
+                                                      int out_ld, int splits) {
     const std::int64_t i = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= static_cast<std::int64_t>(n) * t) { return; }
+    float sum = 0.0F;
+    for (int split = 0; split < splits; ++split) {
+        sum += partial[static_cast<std::int64_t>(split) * n * t + i];
+    }
     const int col = static_cast<int>(i / n);
     const int row = static_cast<int>(i % n);
-    out[static_cast<std::int64_t>(col) * out_ld + row] = __float2bfloat16(partial[i]);
+    out[static_cast<std::int64_t>(col) * out_ld + row] = __float2bfloat16(sum);
 }
 
 #endif // sm_70

@@ -335,7 +335,8 @@ public:
     // step. Requires the ordinary backend; M1 rejects vision, MTP bridges and prefix taps.
     [[nodiscard]] runtime::MixedBatchResult
     decode_mixed_batch(std::span<const std::uint32_t> lanes,
-                       std::span<const runtime::RoundBudget> budgets, std::uint32_t owner_lane);
+                       std::span<const runtime::RoundBudget> budgets, std::uint32_t owner_lane,
+                       std::span<const runtime::GrammarMask> grammar_masks = {});
     // True iff this Program planned the L2 mixed frame (ordinary backend, concurrency >= 2) or the
     // M3 mixed MTP frame (MTP backend, concurrency >= 2).
     [[nodiscard]] bool supports_mixed_unit() const noexcept {

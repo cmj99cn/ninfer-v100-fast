@@ -182,8 +182,9 @@ template <>
 runtime::MixedBatchResult
 Program<Variant>::decode_mixed_batch(std::span<const std::uint32_t> lanes,
                                      std::span<const runtime::RoundBudget> budgets,
-                                     std::uint32_t owner_lane) {
-    return impl_->decode_mixed_batch(lanes, budgets, owner_lane);
+                                     std::uint32_t owner_lane,
+                                     std::span<const runtime::GrammarMask> grammar_masks) {
+    return impl_->decode_mixed_batch(lanes, budgets, owner_lane, grammar_masks);
 }
 
 template <>

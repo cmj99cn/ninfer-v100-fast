@@ -209,7 +209,9 @@ __global__ __launch_bounds__(Q4VoltaMmaSchedule::kThreads, 8) void q4_volta_mma_
                 out[static_cast<std::int64_t>(t0 + row_t) * out_ld + col_n] =
                     __float2bfloat16(d[l]);
             } else {
-                atomicAdd(&partial[static_cast<std::int64_t>(t0 + row_t) * n + col_n], d[l]);
+                const std::int64_t index = static_cast<std::int64_t>(blockIdx.y) * n * t +
+                                           static_cast<std::int64_t>(t0 + row_t) * n + col_n;
+                partial[index] = d[l];
             }
         }
     }

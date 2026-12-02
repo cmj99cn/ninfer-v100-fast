@@ -412,9 +412,12 @@ endif()
 
 # Product-independent text and media mechanisms.
 add_library(ninfer_text STATIC
+  text/grammar.cpp
   text/unicode.cpp
   ${PROJECT_SOURCE_DIR}/third_party/utf8proc/utf8proc.c)
 ninfer_internal_includes(ninfer_text)
+target_include_directories(ninfer_text PRIVATE ${PROJECT_SOURCE_DIR}/third_party/xgrammar/cpp)
+target_link_libraries(ninfer_text PUBLIC ninfer_xgrammar)
 
 # Shared Qwen tokenizer and chat-template compiler. Family frontends own the resource bytes, the
 # compiled template instance and their output semantics; this library owns only the mechanical
@@ -423,8 +426,11 @@ add_library(ninfer_qwen_frontend STATIC
   frontend/chat_template.cpp
   frontend/digest.cpp
   frontend/qwen_tool_call_parser.cpp
+  frontend/qwen_tool_call_grammar.cpp
+  frontend/qwen_tool_call_output_decoder.cpp
   frontend/tokenizer.cpp)
 ninfer_internal_includes(ninfer_qwen_frontend)
+target_include_directories(ninfer_qwen_frontend PRIVATE ${PROJECT_SOURCE_DIR}/third_party/xgrammar/cpp)
 target_link_libraries(ninfer_qwen_frontend PUBLIC ninfer_text)
 
 if(NINFER_SKIP_FFMPEG)
