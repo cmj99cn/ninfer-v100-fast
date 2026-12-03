@@ -23,6 +23,7 @@
 #include <cstdint>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <vector>
 
 namespace ninfer::targets::qwen4_exp::detail::NINFER_QWEN4EXP_RUNTIME_NS {
@@ -45,6 +46,17 @@ struct QsaLayerStateView {
     void (*publish)(void* context) = nullptr;
     void* publish_context = nullptr;
 };
+
+// The speculative state transaction and the prefix publish/consume paths copy a cache plane by
+// logical page index, which is only valid when the token K/V slots are the logical pages. The KV
+// host tier makes them distinct, so those paths assert the device-only identity mapping explicitly
+// (they are unreachable while the host tier is active per the M2 scope).
+inline void require_device_identity_qsa_cache(const ops::QsaCacheView& cache) {
+    if (cache.k_pages.ne[3] != cache.token_page_table.ne[0]) {
+        throw std::logic_error(
+            "QSA direct KV copy requires the device-only identity page mapping");
+    }
+}
 
 struct LastStageCapture {
     bool enabled = false;
@@ -163,6 +175,7 @@ public:
     // device-only path. The host pointers address this rank's pinned selection/counts/positions
     // staging and are also null when inactive.
     [[nodiscard]] QsaPageCache* qsa_page_cache(std::int32_t slot) const noexcept;
+    [[nodiscard]] std::size_t qsa_cache_count() const noexcept { return qsa_page_caches_.size(); }
     [[nodiscard]] bool qsa_host_tier_active() const noexcept { return host_tier_active_; }
     [[nodiscard]] std::int32_t* qsa_host_counts() const noexcept;
     [[nodiscard]] std::int32_t* qsa_host_selection() const noexcept;

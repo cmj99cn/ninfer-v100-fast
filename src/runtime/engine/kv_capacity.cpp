@@ -62,16 +62,18 @@ std::size_t SequenceCapacityCurve::reservation_bytes(std::uint32_t main_page_gro
                        "sequence capacity reservation overflows size_t");
 }
 
-std::size_t
-SequenceCapacityCurve::resident_reservation_bytes(std::uint32_t resident_page_groups) const {
+std::size_t SequenceCapacityCurve::resident_reservation_bytes(
+    std::uint32_t resident_groups, std::uint32_t logical_groups) const {
     validate_curve(*this);
-    if (resident_page_groups == 0) {
-        throw std::invalid_argument("resident Main KV page count must be positive");
+    if (resident_groups == 0 || logical_groups == 0) {
+        throw std::invalid_argument("resident/logical Main KV page counts must be positive");
     }
-    // The resident budget must be expressible from a uniform per-group cost so a resident extent
-    // below `minimum_main_page_groups` is still well defined. A zero-intercept curve has
-    // `minimum_device_reservation_bytes == minimum_main_page_groups * per_group`; a curve with a
-    // separate fixed component is not a device-extent curve and is rejected here.
+    if (resident_groups > logical_groups) {
+        throw std::invalid_argument("resident Main KV page count exceeds the logical plan");
+    }
+    // The split budget must be expressible from a uniform per-group cost. A zero-intercept curve
+    // has `minimum_device_reservation_bytes == minimum_main_page_groups * per_group`; a curve with
+    // a separate fixed component is not a device-extent curve and is rejected here.
     if (minimum_device_reservation_bytes % minimum_main_page_groups != 0) {
         throw std::invalid_argument(
             "resident KV budgeting requires a zero-intercept capacity curve");
@@ -82,7 +84,17 @@ SequenceCapacityCurve::resident_reservation_bytes(std::uint32_t resident_page_gr
         throw std::invalid_argument(
             "resident KV budgeting requires a uniform per-group capacity curve");
     }
-    return checked_mul(resident_page_groups, per_group,
+    if (main_page_token_bytes > per_group ||
+        main_page_resident_bytes != per_group - main_page_token_bytes) {
+        throw std::invalid_argument(
+            "resident KV budgeting requires a token/resident split of the per-group cost");
+    }
+    // Only the token K/V planes shrink with the device extent; the always-resident remainder
+    // (index-K) is allocated for every logical page group.
+    return checked_add(checked_mul(resident_groups, main_page_token_bytes,
+                                   "resident sequence capacity token budget overflows size_t"),
+                       checked_mul(logical_groups, main_page_resident_bytes,
+                                   "resident sequence capacity index budget overflows size_t"),
                        "resident sequence capacity reservation overflows size_t");
 }
 
@@ -164,7 +176,7 @@ KvCapacityResolution resolve_kv_capacity(const KvCapacityPolicy& policy,
     // Logical and resident reservations coincide in the default path, preserving the exact bytes.
     const std::size_t reservation =
         resident_pages == pages ? curve.reservation_bytes(pages)
-                                : curve.resident_reservation_bytes(resident_pages);
+                                : curve.resident_reservation_bytes(resident_pages, pages);
     if (reservation > capacity_budget) {
         throw std::invalid_argument("requested Engine runtime reservation requires " +
                                     std::to_string(reservation) + " bytes, but only " +

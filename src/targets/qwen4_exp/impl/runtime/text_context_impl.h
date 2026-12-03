@@ -1136,6 +1136,80 @@ inline void publish_text_qsa_tail(void* context) {
     pair->first->publish_tail(pair->second);
 }
 
+// Pins a call's write span and restores the entry pin state if the round throws. On the success
+// path `commit` keeps exactly the new tail pinned and leaves every other page unpinned; on an
+// exception the destructor removes the new pins and re-pins the previously retained tail.
+class QsaWritePinScope {
+public:
+    QsaWritePinScope() = default;
+    QsaWritePinScope(const QsaWritePinScope&)            = delete;
+    QsaWritePinScope& operator=(const QsaWritePinScope&) = delete;
+    ~QsaWritePinScope() { restore(); }
+
+    void begin(QsaPageCache& cache) {
+        cache_         = &cache;
+        previous_tail_ = cache.pinned_tail();
+        cache.release_tail();
+    }
+
+    void pin(std::uint32_t page) {
+        cache_->pin(page);
+        pages_.push_back(page);
+    }
+
+    void commit(std::uint32_t keep) {
+        for (auto it = pages_.rbegin(); it != pages_.rend(); ++it) {
+            if (*it == keep) { continue; }
+            if (cache_->pinned(*it)) { cache_->unpin(*it); }
+        }
+        cache_->retain_tail(keep);
+        committed_ = true;
+    }
+
+private:
+    void restore() noexcept {
+        if (cache_ == nullptr || committed_) { return; }
+        for (auto it = pages_.rbegin(); it != pages_.rend(); ++it) {
+            if (cache_->pinned(*it)) { cache_->unpin(*it); }
+        }
+        if (previous_tail_ >= 0) {
+            const auto page = static_cast<std::uint32_t>(previous_tail_);
+            if (!cache_->pinned(page)) { cache_->pin(page); }
+            cache_->retain_tail(page);
+        }
+    }
+
+    QsaPageCache* cache_ = nullptr;
+    std::vector<std::uint32_t> pages_;
+    std::int32_t previous_tail_ = -1;
+    bool committed_             = false;
+};
+
+// Pins one group's attention union and unpins it in reverse order on scope exit.
+class QsaUnionPinScope {
+public:
+    explicit QsaUnionPinScope(QsaPageCache& cache) : cache_(&cache) {}
+    QsaUnionPinScope(const QsaUnionPinScope&)            = delete;
+    QsaUnionPinScope& operator=(const QsaUnionPinScope&) = delete;
+    ~QsaUnionPinScope() { release(); }
+
+    void pin(std::uint32_t page) {
+        cache_->pin(page);
+        pages_.push_back(page);
+    }
+
+private:
+    void release() noexcept {
+        for (auto it = pages_.rbegin(); it != pages_.rend(); ++it) {
+            if (cache_->pinned(*it)) { cache_->unpin(*it); }
+        }
+        pages_.clear();
+    }
+
+    QsaPageCache* cache_;
+    std::vector<std::uint32_t> pages_;
+};
+
 template <class AttentionWeights>
 inline void TextTrunk::run_qsa_layer(
     std::int32_t T, const std::array<const AttentionWeights*, kMaximumDevices>& weights,
@@ -1204,18 +1278,20 @@ inline void TextTrunk::run_qsa_layer(
         QsaPageCache* const page_cache = qsa_state.page_cache;
 
         // Host-tier write span: every logical page qsa_prepare stores into must be device-resident
-        // and pinned so the later grouped attention can still read those bytes.
+        // and pinned so the later grouped attention can still read those bytes. The scope removes
+        // every new pin (and restores the previous tail) if any later step throws.
         std::uint32_t write_last = 0;
         std::vector<std::uint32_t> write_pages;
+        QsaWritePinScope write_scope;
         if (page_cache != nullptr) {
             const std::uint32_t write_first =
                 qsa_state.write_base / static_cast<std::uint32_t>(ops::kQsaTokenPageSize);
             write_last = (qsa_state.write_base + static_cast<std::uint32_t>(T) - 1U) /
                          static_cast<std::uint32_t>(ops::kQsaTokenPageSize);
             write_pages.reserve(static_cast<std::size_t>(write_last - write_first) + 1U);
-            page_cache->release_tail();
+            write_scope.begin(*page_cache);
             for (std::uint32_t page = write_first; page <= write_last; ++page) {
-                page_cache->pin(page);
+                write_scope.pin(page);
                 write_pages.push_back(page);
             }
             page_cache->ensure_write_pages(write_pages, stream_for(rank));
@@ -1289,10 +1365,11 @@ inline void TextTrunk::run_qsa_layer(
                 selection_capacity, static_cast<std::uint32_t>(cache.token_page_table.ne[0]),
                 page_cache->device_pages());
             for (const QsaAttentionGroup& group : groups) {
+                QsaUnionPinScope union_scope(*page_cache);
+                for (const std::uint32_t page : group.pages) { union_scope.pin(page); }
+                page_cache->ensure_attention_pages(group.pages, stream_for(rank));
                 const std::int32_t begin = static_cast<std::int32_t>(group.begin);
                 const std::int32_t count = static_cast<std::int32_t>(group.end - group.begin);
-                for (const std::uint32_t page : group.pages) { page_cache->pin(page); }
-                page_cache->ensure_attention_pages(group.pages, stream_for(rank));
                 const ops::QsaBatchView group_batch{
                     .positions     = batch.positions.slice(0, begin, count),
                     .valid_columns = batch.valid_columns,
@@ -1308,17 +1385,13 @@ inline void TextTrunk::run_qsa_layer(
                 ops::qsa_sparse_gqa(group_query, group_gate, cache, group_batch, group_selected,
                                     static_cast<std::uint32_t>(count), workspace_, group_out,
                                     stream_for(rank));
-                for (const std::uint32_t page : group.pages) { page_cache->unpin(page); }
             }
             if (live < static_cast<std::uint32_t>(T)) {
                 Tensor silent = attention.slice(2, static_cast<std::int32_t>(live),
                                                 static_cast<std::int32_t>(T - live));
                 CUDA_CHECK(cudaMemsetAsync(silent.data, 0, silent.bytes(), stream_for(rank)));
             }
-            for (const std::uint32_t page : write_pages) {
-                if (page != write_last) { page_cache->unpin(page); }
-            }
-            page_cache->retain_tail(write_last);
+            write_scope.commit(write_last);
         }
         NINFER_QWEN4EXP_DIAG_OP_END("qsa_attn");
         NINFER_QWEN4EXP_DIAG_MARK("qsa_attn");

@@ -277,6 +277,49 @@ int run(cudaStream_t stream) {
         QsaPageCache too_small(64, 1, 65, 2, 1, stream);
     });
 
+    // Retained tail state: idempotent retain, switching releases the old tail, reset clears
+    // everything, and retaining an unpinned page is rejected.
+    {
+        QsaPageCache tail_cache(8, 2, 8, 3, 0, stream);
+
+        tail_cache.pin(4);
+        tail_cache.retain_tail(4);
+        check(tail_cache.pinned_tail() == 4 && tail_cache.pinned(4),
+              "retain_tail did not track the pinned page");
+        tail_cache.retain_tail(4);
+        check(tail_cache.pinned_tail() == 4 && tail_cache.pinned(4),
+              "retaining the same tail twice was not idempotent");
+
+        tail_cache.pin(5);
+        tail_cache.retain_tail(5);
+        check(tail_cache.pinned_tail() == 5 && tail_cache.pinned(5),
+              "retain_tail did not switch to the new tail");
+        check(!tail_cache.pinned(4), "switching the tail did not release the old tail");
+
+        tail_cache.release_tail();
+        check(tail_cache.pinned_tail() == -1 && !tail_cache.pinned(5),
+              "release_tail did not drop the tail pin");
+        check(tail_cache.pinned_tail() == -1, "release_tail did not clear the tracked page");
+
+        expect_throw<std::logic_error>("retain_tail of an unpinned page",
+                                       [&] { tail_cache.retain_tail(6); });
+
+        tail_cache.pin(6);
+        tail_cache.retain_tail(6);
+        tail_cache.reset(stream);
+        check(tail_cache.pinned_tail() == -1, "reset did not clear the retained tail");
+        bool any_pinned = false;
+        bool any_written = false;
+        for (std::uint32_t page = 0; page < 8; ++page) {
+            any_pinned  = any_pinned || tail_cache.pinned(page);
+            any_written = any_written || tail_cache.state(page) != KvPageState::Unwritten;
+        }
+        check(!any_pinned, "reset left a pinned page behind");
+        check(!any_written, "reset left a written page state behind");
+        check(tail_cache.spill_count() == 0 && tail_cache.restore_count() == 0,
+              "reset did not clear the spill/restore counters");
+    }
+
     return failures;
 }
 

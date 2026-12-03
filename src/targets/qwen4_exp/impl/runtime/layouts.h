@@ -15,6 +15,9 @@ struct SequencePlanningInputs {
     std::uint32_t max_concurrency = 1;
     std::uint32_t prefill_chunk   = 0;
     std::uint32_t host_mib        = 0;
+    // True when speculative decoding is disabled and prefix caching is off, i.e. the M2 host-tier
+    // scope. Only enforced when the resolved device extent is actually below the logical plan.
+    bool host_tier_scope_ok       = true;
     int device                    = 0;
     int tp                        = 1;
 };

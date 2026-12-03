@@ -37,15 +37,6 @@ make_sequence_planner_impl(DeviceContext& device, const EngineOptions& options,
     if (options.kv_host_mib != 0 && options.kv_resident_tokens == 0) {
         throw std::invalid_argument("kv_host_mib requires kv_resident_tokens");
     }
-    // M2 hosts speculative/provisional KV and prefix publish/restore on device only. Enabling the
-    // KV host tier together with either path is rejected until the M4 integrations.
-    if (options.kv_resident_tokens != 0 &&
-        (options.speculative.backend != SpeculativeBackend::None ||
-         options.prefix_cache.enabled)) {
-        throw std::invalid_argument(
-            "kv_resident_tokens requires speculative decoding and prefix caching to be disabled");
-    }
-
     auto planner = std::make_unique<qwen4_exp::detail::SequencePlannerImpl<Variant>>();
     planner->inputs = SequencePlanningInputs{
         .weights_profile = weights_profile,
@@ -54,6 +45,12 @@ make_sequence_planner_impl(DeviceContext& device, const EngineOptions& options,
         .prefill_chunk   = static_cast<std::uint32_t>(
             align_up(options.prefill_chunk, kPrefillChunkAlignment)),
         .host_mib        = options.kv_host_mib,
+        // M2 hosts speculative/provisional KV and prefix publish/restore on device only. This is
+        // checked against the *resolved* extent in finalize, so a `kv_resident_tokens` request that
+        // the floor/cap folds back to the logical plan stays on the device-only path.
+        .host_tier_scope_ok =
+            options.speculative.backend == SpeculativeBackend::None &&
+            !options.prefix_cache.enabled,
         .device          = device.device,
         .tp              = options.tp,
     };
@@ -75,6 +72,8 @@ make_sequence_planner_impl(DeviceContext& device, const EngineOptions& options,
         .minimum_main_page_groups           = minimum_groups,
         .maximum_main_page_groups           = maximum_groups,
         .minimum_resident_main_page_groups  = resident_floor,
+        .main_page_token_bytes              = Variant::main_page_token_bytes,
+        .main_page_resident_bytes           = Variant::main_page_resident_bytes,
         .minimum_device_reservation_bytes   = Variant::minimum_device_reservation_bytes +
                                               static_cast<std::size_t>(minimum_groups - 1) *
                                                   Variant::bytes_per_additional_main_page_group,
@@ -97,6 +96,10 @@ finalize_sequence_plan_impl(std::unique_ptr<qwen4_exp::detail::SequencePlannerIm
         throw std::invalid_argument(
             "qwen4_exp resident page group count exceeds the logical capacity");
     }
+    if (resident_page_groups < main_page_groups && !planner->inputs.host_tier_scope_ok) {
+        throw std::invalid_argument(
+            "kv_resident_tokens requires speculative decoding and prefix caching to be disabled");
+    }
 
     auto plan = std::make_unique<SequencePlanImpl>();
     plan->weights_profile = planner->inputs.weights_profile;
@@ -112,7 +115,7 @@ finalize_sequence_plan_impl(std::unique_ptr<qwen4_exp::detail::SequencePlannerIm
     plan->device_reservation_bytes =
         resident_page_groups == main_page_groups
             ? curve.reservation_bytes(main_page_groups)
-            : curve.resident_reservation_bytes(resident_page_groups);
+            : curve.resident_reservation_bytes(resident_page_groups, main_page_groups);
     const WorkspaceRecipe recipe =
         text_workspace_recipe(planner->inputs.prefill_chunk, planner->inputs.max_concurrency);
     plan->workspace_capacity_bytes = recipe.lane_capacity_bytes;

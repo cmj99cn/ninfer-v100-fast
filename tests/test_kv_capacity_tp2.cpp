@@ -73,6 +73,8 @@ ninfer::runtime::SequenceCapacityCurve make_tp2_curve(std::size_t bytes_per_page
         .main_page_tokens                     = kPageTokens,
         .minimum_main_page_groups             = 1,
         .maximum_main_page_groups             = maximum_main_page_groups,
+        .main_page_token_bytes                = bytes_per_page,
+        .main_page_resident_bytes             = 0,
         .minimum_device_reservation_bytes     = bytes_per_page,
         .bytes_per_additional_main_page_group = bytes_per_page,
     };
@@ -288,6 +290,8 @@ int main() {
             .main_page_tokens                     = kPageTokens,
             .minimum_main_page_groups             = 4,
             .maximum_main_page_groups             = 16,
+            .main_page_token_bytes                = kBytesPerPageInt8Tp2,
+            .main_page_resident_bytes             = 0,
             .minimum_device_reservation_bytes     = 4ULL * kBytesPerPageInt8Tp2,
             .bytes_per_additional_main_page_group = kBytesPerPageInt8Tp2,
         };
@@ -355,6 +359,41 @@ int main() {
         failures += check(capped.resident_page_groups == capped.main_page_groups &&
                               capped.runtime_reservation_bytes == 4ULL * kGiB,
                           "a floor above the logical plan was not capped at the logical extent");
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // 11. Token/index split: only the host-tier-eligible token K/V share scales with the resident
+    //     extent; the always-resident index share is charged for every logical page. The default
+    //     (`resident_tokens == 0`) path still uses the historical logical reservation.
+    // -----------------------------------------------------------------------------------------
+    {
+        constexpr std::size_t kTokenByte  = 600;
+        constexpr std::size_t kIndexByte  = 400;
+        constexpr std::size_t kGroupByte  = kTokenByte + kIndexByte;
+        const ninfer::runtime::SequenceCapacityCurve curve{
+            .main_page_tokens                     = kPageTokens,
+            .minimum_main_page_groups             = 1,
+            .maximum_main_page_groups             = 8,
+            .main_page_token_bytes                = kTokenByte,
+            .main_page_resident_bytes             = kIndexByte,
+            .minimum_device_reservation_bytes     = kGroupByte,
+            .bytes_per_additional_main_page_group = kGroupByte,
+        };
+
+        const auto logical = ninfer::runtime::resolve_kv_capacity(
+            ninfer::KvCapacityPolicy::explicit_capacity(512), curve, 64ULL * kGiB);
+        failures += check(logical.main_page_groups == 8 && logical.resolved_tokens == 512 &&
+                              logical.runtime_reservation_bytes == 8ULL * kGroupByte,
+                          "the split curve changed the default logical reservation");
+
+        const auto split = ninfer::runtime::resolve_kv_capacity(
+            ninfer::KvCapacityPolicy::explicit_capacity(512), curve, 64ULL * kGiB, 256);
+        const std::size_t expected = 4ULL * kTokenByte + 8ULL * kIndexByte;
+        failures += check(split.main_page_groups == 8 && split.resident_page_groups == 4,
+                          "the split curve changed the logical or resident page counts");
+        failures += check(split.runtime_reservation_bytes == expected,
+                          "the resident reservation did not charge token*resident + index*logical");
+        failures += check(expected == 5600, "the split reservation arithmetic changed");
     }
 
     if (failures == 0) { std::cout << "ok\n"; }

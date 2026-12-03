@@ -570,6 +570,7 @@ void ProgramImplCore::publish_prefix(std::uint32_t lane) noexcept {
                 std::byte* dst = base + r * prefix_block_rank_bytes_;
                 for (int qsa = 0; qsa < TextConfig::qsa_layers(); ++qsa) {
                     const ops::QsaCacheView cache = states_[r]->cache(qsa);
+                    require_device_identity_qsa_cache(cache);
                     const auto page_bytes = [](const Tensor& plane) {
                         return static_cast<std::size_t>(plane.ne[0]) *
                                static_cast<std::size_t>(plane.ne[1]) *
@@ -688,6 +689,7 @@ bool ProgramImplCore::restore_prefix(std::uint32_t lane, const PreparedPromptDat
                 const std::byte* src = slab + r * prefix_block_rank_bytes_;
                 for (int qsa = 0; qsa < TextConfig::qsa_layers(); ++qsa) {
                     const ops::QsaCacheView cache = states_[r]->cache(qsa);
+                    require_device_identity_qsa_cache(cache);
                     const std::size_t k_bytes = page_bytes(cache.k_pages);
                     const std::size_t v_bytes = page_bytes(cache.v_pages);
                     const std::size_t index_bytes = page_bytes(cache.index_k_pages);
@@ -1635,10 +1637,26 @@ MetricsSnapshot ProgramImplCore::metrics() const noexcept {
 
     bool active = false;
     for (const LaneState& lane : lanes_) { active = active || lane.active; }
-    const std::uint32_t pages = plan_->main_page_groups + 1;
-    out.main_kv.capacity_pages = pages;
-    out.main_kv.mapped_pages   = active ? pages : 0;
-    out.main_kv.free_pages     = pages - out.main_kv.mapped_pages;
+    const std::uint32_t logical_pages = plan_->main_page_groups + 1;
+    if (plan_->resident_page_groups < plan_->main_page_groups) {
+        // Host-tier active: report the device token slots plus the always-resident logical index
+        // pages, with a blended per-page cost so the page count and page bytes do not contradict
+        // the actual device allocations.
+        const std::uint32_t token_pages = plan_->resident_page_groups;
+        const std::uint32_t index_pages = logical_pages;
+        const std::uint32_t pages       = token_pages + index_pages;
+        const std::uint64_t bytes =
+            static_cast<std::uint64_t>(token_pages) * Variant::main_page_token_bytes +
+            static_cast<std::uint64_t>(index_pages) * Variant::main_page_resident_bytes;
+        out.main_kv.capacity_pages = pages;
+        out.main_kv.mapped_pages   = active ? pages : 0;
+        out.main_kv.free_pages     = pages - out.main_kv.mapped_pages;
+        out.main_kv.page_bytes     = bytes / pages;
+        return out;
+    }
+    out.main_kv.capacity_pages = logical_pages;
+    out.main_kv.mapped_pages   = active ? logical_pages : 0;
+    out.main_kv.free_pages     = logical_pages - out.main_kv.mapped_pages;
     out.main_kv.page_bytes     = Variant::bytes_per_main_page_group;
     return out;
 }

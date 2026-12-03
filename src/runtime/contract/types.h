@@ -141,16 +141,23 @@ struct SequenceCapacityCurve {
     // selection union, write span, and tail must fit in this many device page groups. `0` disables
     // the floor and leaves the logical extent untouched.
     std::uint32_t minimum_resident_main_page_groups  = 0;
+    // Split of one logical Main KV page group's device bytes into the host-tier-eligible token
+    // K/V planes and the always-device-resident remainder (the index-K plane for flash-next).
+    // Their sum must equal `bytes_per_additional_main_page_group` for a host-tier target. qwen3_6
+    // leaves the token share at 0 because it never activates the host tier.
+    std::size_t main_page_token_bytes                = 0;
+    std::size_t main_page_resident_bytes             = 0;
     std::size_t minimum_device_reservation_bytes     = 0;
     std::size_t bytes_per_additional_main_page_group = 0;
 
     [[nodiscard]] std::size_t reservation_bytes(std::uint32_t main_page_groups) const;
     [[nodiscard]] std::uint32_t resolved_tokens(std::uint32_t main_page_groups) const;
-    // Device-resident budget for a page-group count that may be below `minimum_main_page_groups`.
-    // It is only meaningful for a zero-intercept, uniform per-group curve: exactly the flash-next
-    // curve, whose minimum reservation is `minimum_main_page_groups * per_group`. Targets with a
-    // separate fixed reservation component reject `kv_resident_tokens` before this is used.
-    [[nodiscard]] std::size_t resident_reservation_bytes(std::uint32_t resident_page_groups) const;
+    // Device-resident budget for a split extent: `resident_groups` token page groups plus the
+    // `logical_groups` always-resident index page groups. The curve must be zero-intercept and
+    // uniform; the token/resident byte split must equal the per-group stride. This is only used by
+    // a target that activates the host tier (flash-next).
+    [[nodiscard]] std::size_t resident_reservation_bytes(std::uint32_t resident_groups,
+                                                         std::uint32_t logical_groups) const;
 };
 
 struct KvCapacityResolution {

@@ -1034,6 +1034,9 @@ make_sequence_planner_impl(DeviceContext& device, const EngineOptions& options,
           .main_page_tokens                     = static_cast<std::uint32_t>(kPagedKVPageSize),
           .minimum_main_page_groups             = minimum_pages,
           .maximum_main_page_groups             = maximum_pages,
+          // This package never activates the KV host tier, so every page group stays resident.
+          .main_page_token_bytes                = 0,
+          .main_page_resident_bytes             = 0,
           .minimum_device_reservation_bytes     = planner->minimum->device_reservation_bytes,
           .bytes_per_additional_main_page_group = 0,
     };
@@ -1045,6 +1048,8 @@ make_sequence_planner_impl(DeviceContext& device, const EngineOptions& options,
         planner->curve.bytes_per_additional_main_page_group =
             adjacent->device_reservation_bytes - planner->minimum->device_reservation_bytes;
     }
+    planner->curve.main_page_resident_bytes =
+        planner->curve.bytes_per_additional_main_page_group;
     return planner;
 }
 

@@ -69,6 +69,7 @@ struct StateTransaction::Impl {
             bytes += sizeof(std::int32_t);
             for (int slot = 0; slot < TextConfig::qsa_layers(); ++slot) {
                 const ops::QsaCacheView cache = state.cache(slot);
+                require_device_identity_qsa_cache(cache);
                 bytes += max_kv_pages * (state_transaction_detail::page_bytes(cache.k_pages) +
                                          state_transaction_detail::page_bytes(cache.v_pages) +
                                          state_transaction_detail::page_bytes(cache.index_k_pages));
@@ -95,6 +96,7 @@ struct StateTransaction::Impl {
         const cudaStream_t stream = state.stream();
         for (int slot = 0; slot < TextConfig::qsa_layers(); ++slot) {
             const ops::QsaCacheView cache = state.cache(slot);
+            require_device_identity_qsa_cache(cache);
             const std::size_t token_bytes = state_transaction_detail::page_bytes(cache.k_pages);
             const std::size_t index_bytes = state_transaction_detail::page_bytes(cache.index_k_pages);
             for (int page = first_page; page <= last_page; ++page) {

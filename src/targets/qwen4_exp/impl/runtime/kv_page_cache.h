@@ -177,6 +177,9 @@ public:
         if (pin_count_[logical_page] != 1) {
             throw std::logic_error("QSA page cache retained a tail without exactly one pin");
         }
+        if (pinned_tail_ >= 0 && static_cast<std::uint32_t>(pinned_tail_) != logical_page) {
+            unpin(static_cast<std::uint32_t>(pinned_tail_));
+        }
         pinned_tail_ = static_cast<std::int32_t>(logical_page);
     }
 
