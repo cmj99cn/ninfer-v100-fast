@@ -749,6 +749,17 @@ struct MemorySummary {
     std::uint32_t kv_capacity                 = 0; // Resolved page-aligned Main KV capacity.
     std::uint32_t kv_capacity_page_groups     = 0;
     std::uint32_t kv_capacity_max_page_groups = 0;
+    // Effective device-resident Main KV token page slots after the planner's resident floor clamp,
+    // and the logical token pages served from the pinned host tier. Inactive (device-only) routes
+    // report `kv_device_page_groups == kv_capacity_page_groups` and zero host pages.
+    std::uint32_t kv_device_page_groups       = 0;
+    std::uint32_t kv_host_page_groups         = 0;
+    // Pinned host slab bytes owned by the active-request KV host tier, and its page-out (spill) and
+    // page-in (restore) counters. Every field is zero on the device-only path. The counters reset
+    // with each request's KV state, so a consumer reports them per request rather than as a delta.
+    std::size_t kv_host_bytes                 = 0;
+    std::uint64_t kv_spill_count              = 0;
+    std::uint64_t kv_restore_count            = 0;
     KvCacheStorage kv_cache                   = KvCacheStorage::BFloat16;
     ArenaMemorySummary weights;
     ArenaMemorySummary sequence;

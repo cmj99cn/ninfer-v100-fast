@@ -250,7 +250,9 @@ std::string serve_usage_text(const char* argv0) {
            "       --kv-resident-tokens N decouples the device-resident KV budget from the\n"
            "       logical --kv-capacity ceiling (qwen3.8-flash-next only; 0 = logical extent).\n"
            "       --kv-host-mib N sizes the pinned KV host-tier slab in MiB (0 = full logical\n"
-           "       remainder); it requires --kv-resident-tokens and is not active yet.\n"
+           "       remainder); it requires --kv-resident-tokens. The active-request host tier\n"
+           "       requires --spec none and prefix caching off; MTP/DFlash and prefix host\n"
+           "       paging remain device-only.\n"
             "       --no-prefix-reuse disables compatible-prefix caching (enabled by default).\n"
             "       Prefix reuse supports --tp 2 with --spec mtp, including exact prompt hits.\n"
             "       Reuse resumes a retained frontier or complete turn/response checkpoint;\n"
@@ -702,7 +704,7 @@ ServeOptions parse_serve_options(int argc, char** argv) {
     if (options.max_context == 0) { throw std::invalid_argument("--max-context must be positive"); }
     if (options.kv_host_mib != 0 && options.kv_resident_tokens == 0) {
         throw std::invalid_argument(
-            "--kv-host-mib requires --kv-resident-tokens; the KV host tier is not active yet");
+            "--kv-host-mib requires --kv-resident-tokens");
     }
     if (options.kv_capacity.mode == KvCapacityMode::Explicit &&
         options.kv_capacity.explicit_tokens < options.max_context) {

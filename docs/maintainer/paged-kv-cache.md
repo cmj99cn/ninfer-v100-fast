@@ -27,7 +27,8 @@ Op 的状态效果、kernel 寻址约束和性能准入条件。具体 allocator
 
 ### 1.1 Non-goals
 
-- request preemption、swap、KV offload 或跨 GPU storage；
+- request preemption、swap、跨 GPU storage 或磁盘 KV tier；bounded active-request host tier
+  是本设计的明确例外，见 §3.4；
 - active requests 之间共享可写 prefix、page reference counting 或 copy-on-write branching；
 - arbitrary longest-common-prefix reuse；
 - 用一个 universal raw-byte allocator 在 serving 期间动态重分不同 KV layouts 的显存；
@@ -224,6 +225,36 @@ backend reservation，这是 sizing/accounting invariant violation；运行期�
 失败。空闲 pages 不能解释为另一种 payload，属于 coordinated profile 的 typed slack，不是外部碎片。
 Exact backend 在 startup 时已固定，Engine 应一次性规划各 typed slabs，而不是引入 variable-size raw
 allocator、runtime repartition 或 compaction。
+
+### 3.4 Active-request KV host tier (flash-next M2)
+
+`qwen3.8-flash-next` 的 active request 可以把 Main Text KV 的 device residency 与 logical capacity
+解耦：`EngineOptions.kv_capacity`（serve/CLI 的 `--kv-capacity`）仍决定 admission 的 logical
+page 上限，`EngineOptions.kv_resident_tokens`（`--kv-resident-tokens`）只给出 device 常驻的 token
+预算，`EngineOptions.kv_host_mib`（`--kv-host-mib`）给出 pinned host slab 的 MiB 预算（`0` 表示按
+logical remainder 全额分配）。`kv_host_mib` 需要 `kv_resident_tokens != 0`。
+
+Device 常驻 page group 数由 resolver 计算：把 `kv_resident_tokens` 按 `P=64` 向上取整、clamp 到
+logical page group 范围，再抬升到 target 的 resident floor（一次 attention row 的 selection 上界、
+write span 与 tail 必须同时放得下）。因此实际生效的 device page 数可能大于请求值；`MemorySummary`
+的 `kv_device_page_groups` 报告的是 floor clamp 之后的生效值，`kv_host_page_groups` 报告由 host
+tier 承载的 logical token page 数，两者之和等于 `kv_capacity_page_groups`。device-only 路径下二者
+分别为 `kv_capacity_page_groups` 与 `0`，且 `kv_host_bytes`、`kv_spill_count`、`kv_restore_count`
+均为 0。
+
+Host tier 的每个 QSA layer 拥有一个 device K/V slot pool、一个按 logical page 寻址的 pinned host
+slab，以及一张区分 token page 与 index page 的 mapping table。KV 只做 verbatim byte move
+（`PagedKVPool` 的 plane copy，不 re-quant、不 re-decode、不 recompute），所有 D2H/H2D 与 table
+upload 都排在构造时固定的同一个 stream 上，spill 与之后的 slot 复用、restore 与之后的 attention
+读取因此天然有序。write span 涉及的 page 在 `qsa_prepare` 前 pin 成 device-resident；attention 按
+selection union 的 device budget 分成连续 row group，每组在 `qsa_sparse_gqa` 前 restore 并 pin 其
+union；每轮结束时只保留 partial tail page 处于 pinned 状态，下一次 append 不会触发它 spill。
+index-K 与 index block table 始终 device-resident、logical extent 不变。
+
+M2 的 host tier 只对 `SpeculativeBackend::None` 且 prefix cache 关闭的 active request 生效；
+MTP/DFlash 的 provisional KV、prefix publish/restore 与跨 request 的 retained block 仍走 device-only
+路径。planner 在 resolved extent 上检查该 scope，若 resident split 折叠回 logical plan 则整条路径
+保持 device-only（逐字节不变）。MTP/DFlash/prefix 的 host 分页属于 M4，不在本契约内。
 
 ---
 

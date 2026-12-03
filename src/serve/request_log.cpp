@@ -551,6 +551,8 @@ std::string format_server_start_json(
           {"kv_capacity", memory.kv_capacity},
           {"kv_capacity_page_groups", memory.kv_capacity_page_groups},
           {"kv_capacity_max_page_groups", memory.kv_capacity_max_page_groups},
+          {"kv_device_page_groups", memory.kv_device_page_groups},
+          {"kv_host_page_groups", memory.kv_host_page_groups},
           {"max_concurrency", options.max_concurrency},
           {"max_pending_requests", options.max_pending_requests},
           {"pending_timeout_ms", options.pending_timeout_ms},
@@ -589,7 +591,10 @@ std::string format_server_start_json(
              {"cuda_graph_observed_bytes", memory.cuda_graph_observed_bytes},
              {"cuda_graph_peer_observed_bytes", memory.cuda_graph_peer_observed_bytes},
              {"cuda_graph_node_count", memory.cuda_graph_node_count},
-             {"kv_payload_bytes", memory.kv_payload_bytes}};
+             {"kv_payload_bytes", memory.kv_payload_bytes},
+             {"kv_host_bytes", memory.kv_host_bytes},
+             {"kv_spill_count", memory.kv_spill_count},
+             {"kv_restore_count", memory.kv_restore_count}};
     record["environment"] =
         Json{{"device", environment.device},
              {"gpu_name", environment.gpu_name},

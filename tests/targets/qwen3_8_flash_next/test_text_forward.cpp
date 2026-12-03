@@ -33,6 +33,7 @@ struct QsaDumpEntry {
 };
 
 std::vector<QsaDumpEntry> g_qsa_entries;
+std::vector<std::uint32_t> g_ple_rows_full;
 std::vector<float> g_index_query;
 std::vector<float> g_index_keys;
 std::int32_t g_index_tokens = 0;
@@ -76,9 +77,10 @@ void flash_next_record_qsa(const ninfer::ops::QsaBatchView& batch,
         }
         return values;
     };
-    g_index_query = widen(index_query);
+    const std::vector<float> chunk_query = widen(index_query);
+    g_index_query.insert(g_index_query.end(), chunk_query.begin(), chunk_query.end());
     g_index_keys  = widen(cache.index_k_pages);
-    g_index_tokens = tokens;
+    g_index_tokens += tokens;
     g_index_pages  = cache.index_k_pages.ne[3];
     for (std::int32_t b = 0; b < rows; ++b) {
         for (std::int32_t t = 0; t < tokens; ++t) {
@@ -159,14 +161,26 @@ void require(bool condition, const std::string& message) {
     if (!condition) { throw std::runtime_error(message); }
 }
 
+std::uint32_t environment_u32(const char* name, std::uint32_t fallback) {
+    const char* value = std::getenv(name);
+    if (value == nullptr || value[0] == '\0') { return fallback; }
+    return static_cast<std::uint32_t>(std::stoul(value));
+}
+
 bool g_dump_written = false;
 
 void write_parity_dump(const char* path, const rt::TextState& state,
-                       std::span<const TokenId> prompt) {
+                       std::span<const TokenId> prompt,
+                       const std::uint32_t* host_ple_rows = nullptr) {
     const std::size_t tokens = prompt.size();
     const std::size_t heads  = 16;
     std::vector<std::uint32_t> rows(heads * tokens);
-    CUDA_CHECK(cudaMemcpy(rows.data(), state.ple_rows(), rows.size() * 4, cudaMemcpyDeviceToHost));
+    if (host_ple_rows != nullptr) {
+        std::copy(host_ple_rows, host_ple_rows + rows.size(), rows.begin());
+    } else {
+        CUDA_CHECK(cudaMemcpy(rows.data(), state.ple_rows(), rows.size() * 4,
+                              cudaMemcpyDeviceToHost));
+    }
     std::FILE* file = std::fopen(path, "w");
     if (file == nullptr) { throw std::runtime_error("cannot open the parity dump path"); }
     std::fprintf(file, "flash-next-dump v1\n");
@@ -331,6 +345,10 @@ RunOutcome run_prompt(DeviceContext& device, const detail::Variant::ModelView& v
     const bool dump_here  = dump_path != nullptr && !g_dump_written;
     if (dump_here) {
         g_qsa_entries.clear();
+        g_index_query.clear();
+        g_index_keys.clear();
+        g_index_tokens  = 0;
+        g_index_pages   = 0;
         g_qsa_recording = true;
     }
     const TokenId first = trunk.prefill(prompt);
@@ -373,18 +391,58 @@ TokenId run_long_prompt(DeviceContext& device, const detail::Variant::ModelView&
                         std::span<const TokenId> prompt, const char* dump_path) {
     using ModelView = detail::Variant::ModelView;
     const std::uint32_t tokens = static_cast<std::uint32_t>(prompt.size());
-    rt::TextState state(device, view, tokens, tokens);
+    const std::uint32_t capacity =
+        environment_u32("NINFER_FLASH_NEXT_KV_CAPACITY", tokens);
+    require(capacity >= tokens, "the long prompt exceeds NINFER_FLASH_NEXT_KV_CAPACITY");
+    const std::uint32_t chunk =
+        std::max<std::uint32_t>(1, environment_u32("NINFER_FLASH_NEXT_PREFILL_CHUNK", 1024));
+    // NINFER_FLASH_NEXT_KV_RESIDENT is a device-resident token budget; 0 keeps the device-only
+    // path. It is rounded up to token page groups and clamped to the logical page groups, exactly
+    // as the production resolver does before applying the resident floor.
+    const std::uint32_t resident_tokens =
+        environment_u32("NINFER_FLASH_NEXT_KV_RESIDENT", 0);
+    const std::uint32_t logical_page_groups = capacity / detail::Variant::kv_page_tokens;
+    std::uint32_t device_page_groups        = 0;
+    if (resident_tokens != 0) {
+        device_page_groups = static_cast<std::uint32_t>(
+            1ULL + (static_cast<std::uint64_t>(resident_tokens) - 1ULL) /
+                       detail::Variant::kv_page_tokens);
+        device_page_groups = std::min(device_page_groups, logical_page_groups);
+    }
+    const std::uint32_t forward_tokens = std::min(chunk, tokens);
+    rt::TextState state(device, view, capacity, forward_tokens, /*tp=*/1, /*rank=*/0,
+                        /*replay_width=*/1, device_page_groups, /*host_mib=*/0);
 
-    const auto recipe = rt::text_workspace_recipe(tokens, 1);
-    DeviceArena activations(rt::text_activation_capacity_bytes(tokens));
+    const auto recipe = rt::text_workspace_recipe(forward_tokens, 1);
+    DeviceArena activations(rt::text_activation_capacity_bytes(forward_tokens));
     DeviceArena workspace(recipe.lane_capacity_bytes);
     rt::TextTrunk trunk(view, state, activations, workspace, device.stream);
 
     g_qsa_entries.clear();
+    g_index_query.clear();
+    g_index_keys.clear();
+    g_index_tokens = 0;
+    g_index_pages  = 0;
+    g_ple_rows_full.assign(static_cast<std::size_t>(ops::kPleHeads) * tokens, 0);
     g_qsa_recording = true;
-    const TokenId token = trunk.prefill(prompt);
+    TokenId token   = 0;
+    for (std::uint32_t begin = 0; begin < tokens; begin += chunk) {
+        const std::uint32_t count = std::min(chunk, tokens - begin);
+        token = trunk.prefill(std::span<const TokenId>{prompt.data() + begin, count});
+        std::vector<std::uint32_t> rows(
+            static_cast<std::size_t>(ops::kPleHeads) * count);
+        CUDA_CHECK(cudaMemcpy(rows.data(), state.ple_rows(), rows.size() * 4,
+                              cudaMemcpyDeviceToHost));
+        std::copy(rows.begin(), rows.end(),
+                  g_ple_rows_full.begin() +
+                      static_cast<std::ptrdiff_t>(static_cast<std::size_t>(ops::kPleHeads) *
+                                                  begin));
+    }
     g_qsa_recording = false;
-    if (dump_path != nullptr) { write_parity_dump(dump_path, state, prompt); }
+    if (dump_path != nullptr) {
+        write_parity_dump(dump_path, state, prompt, g_ple_rows_full.data());
+    }
+    g_ple_rows_full.clear();
     return token;
 }
 

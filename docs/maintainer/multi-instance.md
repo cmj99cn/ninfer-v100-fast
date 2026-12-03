@@ -15,7 +15,9 @@
   executor。
 - KV 只有两级：每 Engine 私有的 device KV，以及启用 host tier 时进程共享的 pinned host
   prefix-KV。host tier 只保存完整 64-token prefix block 和 snapshot，不是所有活跃请求的 KV；
-  没有磁盘 KV tier、KV offload 或全局活跃 KV 池。artifact mmap 是权重，不属于 KV 缓存。
+  此外 `qwen3.8-flash-next` 另有每个 Engine 私有、非共享的 bounded active-request host tier
+  （仅 `--spec none` 且 prefix cache 关闭）。没有磁盘 KV tier 或全局活跃 KV 池。artifact mmap
+  是权重，不属于 KV 缓存。
 - 前端只有一个 OpenAI/Anthropic 入口；`EnginePool` 是所有请求唯一的 admission 队列。
 
 非目标：多进程/多机、运行中抢占或迁移、运行期改变组数或卡数、同进程混合 TP 宽度、TP8。
@@ -353,6 +355,6 @@ MTP acceptance、queue wait、free KV pages、host tier 实际分配量，以及
 - 多组不支持 DFlash；`--groups > 1 --spec dflash` 在启动时拒绝。
 - 一个实例段错误会带走整个进程；本设计不提供进程级隔离。
 - Vision 的 device 权重仍按实例私有，每个实例各持一份。
-- KV 只有 device KV 和 pinned host prefix-KV 两级；没有磁盘 KV tier、KV offload 或全局活跃
-  KV 池。
+- KV 有 device KV 和 pinned host prefix-KV，以及 `qwen3.8-flash-next` 每个 Engine 私有的
+  bounded active-request host tier；没有磁盘 KV tier 或全局活跃 KV 池。
 - 运行时不能改变组数、每实例 lane 数或 host tier 预算。

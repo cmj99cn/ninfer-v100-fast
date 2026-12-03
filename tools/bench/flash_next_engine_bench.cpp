@@ -60,6 +60,8 @@ struct Options {
     std::string expert_prewarm = "auto";
     std::uint32_t prewarm_reserve_gib = 12;
     std::string kv_cache = "int8";
+    std::uint32_t kv_resident_tokens = 0;
+    std::uint32_t kv_host_mib = 0;
 };
 
 void require(bool condition, const std::string& message) {
@@ -181,6 +183,11 @@ Options parse_options(int argc, char** argv) {
             require(options.kv_cache == "bf16" || options.kv_cache == "int8" ||
                         options.kv_cache == "iq4nl",
                     "--kv-cache must be bf16, int8 or iq4nl");
+        } else if (arg == "--kv-resident-tokens") {
+            options.kv_resident_tokens =
+                static_cast<std::uint32_t>(std::stoul(next()));
+        } else if (arg == "--kv-host-mib") {
+            options.kv_host_mib = static_cast<std::uint32_t>(std::stoul(next()));
         } else {
             throw std::invalid_argument("unknown argument " + arg);
         }
@@ -196,6 +203,8 @@ Options parse_options(int argc, char** argv) {
     require(options.decode_tokens > 0, "the decode token budget must be positive");
     require(options.reps > 0, "the repetition count must be positive");
     require(options.warmup >= 0, "the warmup count must be non-negative");
+    require(options.kv_host_mib == 0 || options.kv_resident_tokens != 0,
+            "--kv-host-mib requires --kv-resident-tokens");
     return options;
 }
 
@@ -232,6 +241,8 @@ EngineOptions engine_options(const Options& options) {
     engine.kv_cache = options.kv_cache == "bf16" ? ninfer::KvCacheStorage::BFloat16
                       : options.kv_cache == "iq4nl" ? ninfer::KvCacheStorage::Int4NLGroup32
                                                     : ninfer::KvCacheStorage::Int8Group64;
+    engine.kv_resident_tokens = options.kv_resident_tokens;
+    engine.kv_host_mib        = options.kv_host_mib;
     engine.speculative.backend      = ninfer::product::parse_speculative_backend(options.spec);
     engine.speculative.draft_tokens = options.draft_tokens;
     if (engine.speculative.backend == ninfer::SpeculativeBackend::DFlash2) {
@@ -320,6 +331,11 @@ Json memory_json(const MemorySummary& memory) {
         {"host_resident_bytes", memory.host_resident_bytes},
         {"kv_capacity_page_groups", memory.kv_capacity_page_groups},
         {"kv_capacity", memory.kv_capacity},
+        {"kv_device_page_groups", memory.kv_device_page_groups},
+        {"kv_host_page_groups", memory.kv_host_page_groups},
+        {"kv_host_bytes", memory.kv_host_bytes},
+        {"kv_spill_count", memory.kv_spill_count},
+        {"kv_restore_count", memory.kv_restore_count},
     };
 }
 
@@ -465,6 +481,8 @@ Json run_bench(const Options& options) {
                  hits + misses == 0 ? 1.0 : static_cast<double>(hits) / static_cast<double>(hits + misses)},
                 {"expert_tier_rounds", after.expert_tier_rounds - before.expert_tier_rounds},
                 {"expert_tier_swaps", after.expert_tier_swaps - before.expert_tier_swaps},
+                {"kv_spills", after.kv_spill_count},
+                {"kv_restores", after.kv_restore_count},
                 {"acceptance", acceptance_json(result)},
             });
             decode_seconds_sum += result.timings.decode_seconds;
@@ -529,7 +547,9 @@ Json run_bench(const Options& options) {
           {"expert_dma_share", options.expert_dma_share},
           {"expert_cpu_threads", options.expert_cpu_threads},
           {"max_concurrency", kMaxConcurrency},
-          {"kv_cache", options.kv_cache}}},
+          {"kv_cache", options.kv_cache},
+          {"kv_resident_tokens", options.kv_resident_tokens},
+          {"kv_host_mib", options.kv_host_mib}}},
         {"cuda_runtime", std::to_string(runtime_version / 1000) + "." +
                              std::to_string((runtime_version % 1000) / 10)},
         {"device", device_json(0)},

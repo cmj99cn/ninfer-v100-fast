@@ -257,6 +257,13 @@ void print_generation_summary(const ninfer::GenerationResult& result,
     print_metric("KV capacity", std::to_string(memory.kv_capacity));
     print_metric("KV page groups", std::to_string(memory.kv_capacity_page_groups) + " / " +
                                        std::to_string(memory.kv_capacity_max_page_groups));
+    if (memory.kv_host_page_groups != 0) {
+        print_metric("KV host tier", std::to_string(memory.kv_device_page_groups) + " device / " +
+                                         std::to_string(memory.kv_host_page_groups) + " host pages, " +
+                                         format_bytes(memory.kv_host_bytes));
+        print_metric("KV page traffic", std::to_string(memory.kv_spill_count) + " spill / " +
+                                            std::to_string(memory.kv_restore_count) + " restore");
+    }
     print_metric("gpu weights used", format_arena_used(memory.weights));
     print_metric("gpu sequence used", format_arena_used(memory.sequence));
     print_metric("kv cache dtype", format_kv_cache(memory.kv_cache));

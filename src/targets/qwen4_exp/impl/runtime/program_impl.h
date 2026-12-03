@@ -1579,6 +1579,18 @@ MemorySummary ProgramImplCore::memory_summary() const noexcept {
     out.kv_capacity_page_groups = plan_->main_page_groups + 1;
     out.kv_capacity_max_page_groups = plan_->main_page_groups + 1;
     const auto slot = std::size_t{0};
+    // The host tier owns every logical token page outside the post-clamp device slot budget. On the
+    // device-only path `resident_page_groups == main_page_groups` and both extents are the logical
+    // page count (the trailing QSA page included), so these reduce to the historical figures.
+    const std::uint32_t logical_pages = plan_->main_page_groups + 1;
+    const std::uint32_t device_pages  =
+        plan_->resident_page_groups < plan_->main_page_groups ? plan_->resident_page_groups
+                                                              : logical_pages;
+    out.kv_device_page_groups = device_pages;
+    out.kv_host_page_groups   = logical_pages - device_pages;
+    out.kv_host_bytes         = states_[slot]->qsa_host_bytes();
+    out.kv_spill_count        = states_[slot]->qsa_spill_count();
+    out.kv_restore_count      = states_[slot]->qsa_restore_count();
     const TextResidentStats* resident = models_[slot]->resident;
     if (resident != nullptr) {
         out.weights = ArenaMemorySummary{static_cast<std::size_t>(resident->weights_capacity_bytes),

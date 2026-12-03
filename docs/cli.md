@@ -177,6 +177,8 @@ rejected by `ninfer`.
 |---|---|---:|
 | `--max-context N` | per-sequence logical context ceiling | `2048` |
 | `--kv-capacity N\|auto` | explicit shared Main Text KV capacity, or maximize it from remaining GPU memory; omitted means `--max-context` in the single-Engine path and `align64(max_concurrency * max_context)` per instance in the pool path | `2048` |
+| `--kv-resident-tokens N` (serve only) | `qwen3.8-flash-next`: device-resident Main KV token budget, decoupled from the logical `--kv-capacity`; `0` keeps the device extent equal to the logical capacity; an active host tier requires `--spec none` and prefix caching off | `0` |
+| `--kv-host-mib N` (serve only) | pinned KV host-tier slab in MiB for the active request; `0` sizes the full logical remainder; requires `--kv-resident-tokens`; MTP/DFlash/prefix host paging is not part of this tier | `0` |
 | `--rope native\|yarn` | rotary regime; `yarn` applies YaRN frequency correction and raises the `--max-context` ceiling to `--yarn-origin` x `--yarn-factor` | `native` |
 | `--yarn-factor F` | YaRN scaling factor, in `[1.0, 64.0]`; only read under `--rope yarn`; `origin x factor` must be a whole token count not exceeding `1048576` | `4.0` |
 | `--yarn-origin O` | YaRN origin window; must equal the artifact's registered native context capacity (`262144`) | `262144` |

@@ -525,7 +525,9 @@ TP4（四卡 16GB legacy 回归）把 `--tp 2 --devices 0,1` 换成 `--tp 4 --de
 
 同一进程可以启动多个 Engine，各占一组互不重叠的卡，共享一份只读 artifact mmap 与一份 pinned
 host prefix-KV tier；device 权重与 device KV 仍每实例私有。host tier 只保存 prefix-cache 的
-完整 64-token block 和 snapshot，不是所有活跃请求的 KV；没有磁盘 KV tier 或 KV offload。
+完整 64-token block 和 snapshot，不是所有活跃请求的 KV；此外 `qwen3.8-flash-next` 另有每个
+Engine 私有、非共享的 bounded active-request host tier（仅 `--spec none` 且 prefix cache
+关闭）。没有磁盘 KV tier。
 前端只有一个 OpenAI/Anthropic 入口，`EnginePool` 按前缀命中、空闲容量和 aging 路由到实例，
 不是简单轮询。`--group-devices` 用分号分组；省略 `--tp` 时由组宽推断。每实例的
 `--max-concurrency` 与 `--kv-capacity` 独立配置，`--global-pending-requests` 是共享等待队列
@@ -629,7 +631,7 @@ curl http://127.0.0.1:9010/v1/chat/completions \
 
 - **Vision**：当前自转换 NVFP4 制品包含 Vision；GGUF Q4_K_M 制品拒绝 `--vision`；多实例 Vision（2×TP1）与 TP2 Vision 均已通过真实集成测试。
 - 多实例：2×TP1 通过真实集成测试；4 卡 `2×TP2` 已由第三方在 8×V100-SXM2-32GB 上端到端验证（Vision、MTP、前缀复用、OpenAI/Anthropic、8 并发），8 卡机上两个独立 4 卡池并存也已验证；单池 8×TP1/4×TP2/2×TP4 与 4×TP1 仍未验证，8 卡单池为社区/非契约。4×TP1 与 8×TP1 需要 32GB 卡，16GB V100 放不下一份完整的 27B 权重。
-- KV 只有每实例 device KV 和进程共享的 pinned host prefix-KV 两级；没有磁盘 KV tier、KV offload 或全局活跃 KV 池。
+- KV 有每实例 device KV、进程共享的 pinned host prefix-KV tier，以及 `qwen3.8-flash-next` 的可选 bounded active-request host tier（`--kv-resident-tokens` / `--kv-host-mib`；仅 `--spec none` 且 prefix cache 关闭时生效）；没有磁盘 KV tier 或全局活跃 KV 池。
 - prefix cache 修复后未做长时间浸泡测试；超高压并发下的缓存行为仍在观察。
 - **BFCL 全量 200 条：ninfer no-spec 43.0%（86/200）、MTP-3 43.5%（87/200）**。本轮修复了 tool-call 参数类型、NVFP4 QPN 除数、prefix-reuse 的 rewrite checkpoint 复用，以及 FP16 的 gating/prefill 性能与数值路径；同一 server 重跑已可复现（见“质量”节）。
 
@@ -1247,8 +1249,10 @@ For TP4 (four GPUs, legacy 4×16GB regression), replace `--tp 2 --devices 0,1` w
 
 One process can serve several Engines, each on a disjoint device group, sharing one read-only
 artifact mmap and one pinned host prefix-KV tier; device weights and device KV remain private. The
-host tier stores only complete 64-token prefix-cache blocks and snapshots, not all active KV; there
-is no disk KV tier or KV offload. The single OpenAI/Anthropic frontend routes through `EnginePool`
+host tier stores only complete 64-token prefix-cache blocks and snapshots, not all active KV; the
+separate bounded active-request host tier applies only to `qwen3.8-flash-next` with speculative
+decoding and prefix caching off. There is no disk KV tier. The single OpenAI/Anthropic frontend
+routes through `EnginePool`
 by prefix hit, free capacity, and aging, not simple round-robin. `--group-devices` separates groups
 with semicolons and `--tp` is inferred from the group width when omitted. `--max-concurrency` and
 `--kv-capacity` are per instance; `--global-pending-requests` bounds the shared queue (default 16).
@@ -1358,7 +1362,7 @@ Compatible with `/v1/chat/completions` (including `tools` function calling) and 
 
 - **Vision**: the current self-converted NVFP4 artifact includes Vision; the GGUF Q4_K_M artifact rejects `--vision`; multi-instance Vision (2×TP1) and TP2 Vision have both passed real integration tests.
 - Multi-instance: 2×TP1 has passed a real integration test; the 4-card 2×TP2 profile passed third-party end-to-end validation on an 8×V100-SXM2-32GB host (Vision, MTP, prefix reuse, OpenAI/Anthropic, 8 concurrent), and the same host ran two independent 4-card pools side by side. Single-pool 8xTP1/4xTP2/2xTP4 and 4xTP1 remain unverified; the single-pool 8-card profiles are community/out-of-contract. 4×TP1 and 8×TP1 require 32GB cards; a 16GB V100 cannot hold one full 27B copy.
-- KV has two tiers only: per-instance device KV and the process-shared pinned host prefix-KV tier. There is no disk KV tier, KV offload, or global active-KV pool.
+- KV has per-instance device KV, the process-shared pinned host prefix-KV tier, and an optional bounded active-request host tier for `qwen3.8-flash-next` (`--kv-resident-tokens` / `--kv-host-mib`, only with `--spec none` and prefix caching off). There is no disk KV tier or global active-KV pool.
 - After the prefix-cache fix, no long soak test has been run; cache behavior under very high concurrency is still being observed.
 - **BFCL full 200: ninfer no-spec 43.0% (86/200), MTP-3 43.5% (87/200)**. This round fixed tool-call argument typing, the NVFP4 QPN divisor, the rewrite-checkpoint prefix reuse, and the FP16 gating/prefill performance and numerical paths; same-server reruns are now reproducible (see the “Quality” section).
 

@@ -92,6 +92,9 @@ int run(ninfer::DeviceContext& device) {
     qwen4_exp::detail::QsaPageCache* page_cache = state.qsa_page_cache(0);
     check(page_cache->logical_pages() == logical_pages, "cache logical page count mismatch");
     check(page_cache->device_pages() == floor_groups, "cache device page count mismatch");
+    check(state.qsa_host_bytes() > 0, "the active tier reports no pinned host bytes");
+    check(state.qsa_spill_count() == 0 && state.qsa_restore_count() == 0,
+          "a freshly reset host tier has non-zero spill/restore counters");
 
     std::vector<std::int32_t> table(static_cast<std::size_t>(logical_pages));
     CUDA_CHECK(cudaMemcpy(table.data(), cache.token_page_table.data,
@@ -104,6 +107,8 @@ int run(ninfer::DeviceContext& device) {
     state.reset();
     check(page_cache->pinned_tail() == -1, "reset did not clear the retained tail");
     check(page_cache->device_page_count() == 0, "reset did not free the device slots");
+    check(state.qsa_spill_count() == 0 && state.qsa_restore_count() == 0,
+          "reset did not clear the host-tier spill/restore counters");
     bool all_unwritten = true;
     bool any_pinned    = false;
     for (std::uint32_t page = 0; page < logical_pages; ++page) {
