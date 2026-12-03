@@ -184,7 +184,7 @@ void qsa_sparse_gqa(const Tensor& query, const Tensor& output_gate, const QsaCac
     qsa_require(out.dtype == query.dtype, "out dtype must match query");
     qsa_require_dtype(cache.k_pages, DType::BF16, "key cache must be BF16");
     qsa_require_dtype(cache.v_pages, DType::FP16, "value cache must be FP16");
-    qsa_require_dtype(cache.page_table, DType::I32, "page table must be I32");
+    qsa_require_dtype(cache.token_page_table, DType::I32, "token page table must be I32");
     qsa_require_dtype(batch.positions, DType::I32, "positions must be I32");
     qsa_require_dtype(batch.table_rows, DType::I32, "table_rows must be I32");
     qsa_require_dtype(selected.selection, DType::I32, "selection must be I32");
@@ -226,14 +226,14 @@ void qsa_sparse_gqa(const Tensor& query, const Tensor& output_gate, const QsaCac
                      batch.valid_columns.ne[0] == batch_sz),
                 "valid_columns must be I32 [B] or empty");
     qsa_require(batch.table_rows.ne[0] == batch_sz, "table_rows shape mismatch");
-    qsa_require(cache.page_table.ne[0] > 0 && cache.page_table.ne[1] > 0,
-                "page table must have positive extents");
+    qsa_require(cache.token_page_table.ne[0] > 0 && cache.token_page_table.ne[1] > 0,
+                "token page table must have positive extents");
     qsa_require_contiguous(query, "query must be contiguous");
     qsa_require_contiguous(output_gate, "output_gate must be contiguous");
     qsa_require_contiguous(out, "out must be contiguous");
     qsa_require_contiguous(cache.k_pages, "key cache must be contiguous");
     qsa_require_contiguous(cache.v_pages, "value cache must be contiguous");
-    qsa_require_contiguous(cache.page_table, "page table must be contiguous");
+    qsa_require_contiguous(cache.token_page_table, "token page table must be contiguous");
     qsa_require_contiguous(batch.positions, "positions must be contiguous");
     qsa_require_contiguous(batch.table_rows, "table_rows must be contiguous");
     qsa_require_contiguous(selected.selection, "selection must be contiguous");
@@ -249,7 +249,7 @@ void qsa_sparse_gqa(const Tensor& query, const Tensor& output_gate, const QsaCac
                                     ? static_cast<const int*>(batch.valid_columns.data)
                                     : nullptr;
     const auto* table_rows = static_cast<const int*>(batch.table_rows.data);
-    const auto* page_table = static_cast<const int*>(cache.page_table.data);
+    const auto* token_page_table = static_cast<const int*>(cache.token_page_table.data);
     const auto* k_pages = static_cast<const __nv_bfloat16*>(cache.k_pages.data);
     const auto* v_pages = static_cast<const __half*>(cache.v_pages.data);
     const auto* selection = static_cast<const int*>(selected.selection.data);
@@ -258,15 +258,16 @@ void qsa_sparse_gqa(const Tensor& query, const Tensor& output_gate, const QsaCac
         sparse_gqa_kernel<__half><<<static_cast<unsigned>(grid), 256, 0, stream>>>(
             static_cast<const __half*>(query.data),
             static_cast<const __half*>(output_gate.data), positions, valid_columns, table_rows,
-            tokens, batch_sz, batch.positions.ne[1], head_dim, q_heads, kv_heads, page_table,
-            cache.page_table.ne[0], k_pages, v_pages, selection, count_values,
+            tokens, batch_sz, batch.positions.ne[1], head_dim, q_heads, kv_heads, token_page_table,
+            cache.token_page_table.ne[0], k_pages, v_pages, selection, count_values,
             static_cast<__half*>(out.data));
     } else {
         sparse_gqa_kernel<__nv_bfloat16><<<static_cast<unsigned>(grid), 256, 0, stream>>>(
             static_cast<const __nv_bfloat16*>(query.data),
             static_cast<const __nv_bfloat16*>(output_gate.data), positions, valid_columns,
             table_rows, tokens, batch_sz, batch.positions.ne[1], head_dim, q_heads, kv_heads,
-            page_table, cache.page_table.ne[0], k_pages, v_pages, selection, count_values,
+            token_page_table, cache.token_page_table.ne[0], k_pages, v_pages, selection,
+            count_values,
             static_cast<__nv_bfloat16*>(out.data));
     }
     CUDA_CHECK(cudaGetLastError());

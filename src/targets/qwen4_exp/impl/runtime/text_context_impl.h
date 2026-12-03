@@ -625,14 +625,15 @@ inline ops::QsaCacheView TextState::cache(std::int32_t slot) const {
     const std::size_t base = static_cast<std::size_t>(slot) * qsa_page_bytes_;
     const std::size_t index_base = static_cast<std::size_t>(slot) * qsa_index_page_bytes_;
     return ops::QsaCacheView{
-        .k_pages       = Tensor(static_cast<std::byte*>(k_pages_.p) + base, DType::BF16,
-                                {kHeadDim, 64, kv_heads_, pages}),
-        .v_pages       = Tensor(static_cast<std::byte*>(v_pages_.p) + base, DType::FP16,
-                                {kHeadDim, 64, kv_heads_, pages}),
-        .index_k_pages = Tensor(static_cast<std::byte*>(index_k_pages_.p) + index_base,
-                                DType::BF16,
-                                {TextConfig::index_head_dim, 16, TextConfig::index_kv_heads, pages}),
-        .page_table    = Tensor(page_table_.p, DType::I32, {pages, kBatch}),
+        .k_pages          = Tensor(static_cast<std::byte*>(k_pages_.p) + base, DType::BF16,
+                                   {kHeadDim, 64, kv_heads_, pages}),
+        .v_pages          = Tensor(static_cast<std::byte*>(v_pages_.p) + base, DType::FP16,
+                                   {kHeadDim, 64, kv_heads_, pages}),
+        .index_k_pages    = Tensor(static_cast<std::byte*>(index_k_pages_.p) + index_base,
+                                   DType::BF16,
+                                   {TextConfig::index_head_dim, 16, TextConfig::index_kv_heads, pages}),
+        .token_page_table = Tensor(page_table_.p, DType::I32, {pages, kBatch}),
+        .page_table       = Tensor(page_table_.p, DType::I32, {pages, kBatch}),
     };
 }
 

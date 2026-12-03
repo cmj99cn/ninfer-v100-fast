@@ -212,7 +212,8 @@ int run_case(const Case& c, cudaStream_t stream, WorkspaceArena& arena) {
         tensor(d_k.p, DType::BF16, {kHeadDim, kPageSize, c.kv_heads, c.physical_pages}),
         tensor(d_v.p, DType::FP16, {kHeadDim, kPageSize, c.kv_heads, c.physical_pages}),
         Tensor{},
-        tensor(d_page.p, DType::I32, {c.logical_pages, table_rows})};
+        tensor(d_page.p, DType::I32, {c.logical_pages, table_rows}),
+        Tensor{}};
     QsaBatchView batch{tensor(d_positions.p, DType::I32, {c.T, c.axes, c.B}),
                        tensor(d_valid.p, DType::I32, {c.B}),
                        tensor(d_rows.p, DType::I32, {c.B})};

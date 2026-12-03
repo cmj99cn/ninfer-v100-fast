@@ -385,6 +385,7 @@ int run_prepare(const PrepareCase& c, cudaStream_t stream, WorkspaceArena& arena
         tensor(d_k.p, DType::BF16, {kHeadDim, kQsaTokenPageSize, kKvHeads, c.physical_pages}),
         tensor(d_v.p, DType::FP16, {kHeadDim, kQsaTokenPageSize, kKvHeads, c.physical_pages}),
         tensor(d_index.p, DType::BF16, {kIndexDim, kQsaIndexBlockPageSize, 1, c.index_pages}),
+        tensor(d_page_table.p, DType::I32, {c.logical_pages, static_cast<std::int32_t>(c.table_rows.size())}),
         tensor(d_page_table.p, DType::I32, {c.logical_pages, static_cast<std::int32_t>(c.table_rows.size())})};
     QsaRawRecordWriteView records{
         tensor(d_records.p, DType::BF16, {kIndexDim, c.record_width, c.B}),
@@ -644,6 +645,7 @@ int run_sparse_gqa(const GqaCase& c, cudaStream_t stream, WorkspaceArena& arena)
         tensor(d_k.p, DType::BF16, {kHeadDim, kQsaTokenPageSize, kKvHeads, c.physical_pages}),
         tensor(d_v.p, DType::FP16, {kHeadDim, kQsaTokenPageSize, kKvHeads, c.physical_pages}),
         tensor(d_index.p, DType::BF16, {kIndexDim, kQsaIndexBlockPageSize, 1, c.index_pages}),
+        tensor(d_page_table.p, DType::I32, {c.logical_pages, static_cast<std::int32_t>(c.table_rows.size())}),
         tensor(d_page_table.p, DType::I32, {c.logical_pages, static_cast<std::int32_t>(c.table_rows.size())})};
     QsaBatchView batch{
         tensor(d_positions.p, DType::I32, {c.T, c.axes, c.B}),

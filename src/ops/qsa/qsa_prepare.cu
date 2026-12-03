@@ -260,7 +260,8 @@ void qsa_prepare(const QsaProjectionView& projected, const QsaPrepareParameters&
     qsa_require_dtype(cache.k_pages, DType::BF16, "key cache must be BF16");
     qsa_require_dtype(cache.v_pages, DType::FP16, "value cache must be FP16");
     qsa_require_dtype(cache.index_k_pages, DType::BF16, "index key cache must be BF16");
-    qsa_require_dtype(cache.page_table, DType::I32, "page table must be I32");
+    qsa_require_dtype(cache.token_page_table, DType::I32, "token page table must be I32");
+    qsa_require_dtype(cache.page_table, DType::I32, "index page table must be I32");
 
     qsa_require_dtype(parameters.query_norm, DType::BF16, "query norm must be BF16");
     qsa_require_dtype(parameters.key_norm, DType::BF16, "key norm must be BF16");
@@ -338,8 +339,10 @@ void qsa_prepare(const QsaProjectionView& projected, const QsaPrepareParameters&
                     cache.index_k_pages.ne[1] == kQsaIndexBlockPageSize &&
                     cache.index_k_pages.ne[2] == 1,
                 "index key cache plane shape mismatch");
+    qsa_require(cache.token_page_table.ne[0] > 0 && cache.token_page_table.ne[1] > 0,
+                "token page table must have positive extents");
     qsa_require(cache.page_table.ne[0] > 0 && cache.page_table.ne[1] > 0,
-                "page table must have positive extents");
+                "index page table must have positive extents");
 
     qsa_require_dtype(before.raw_keys, DType::BF16, "tail raw keys must be BF16");
     qsa_require_dtype(before.first_rope, DType::I32, "tail first_rope must be I32");
@@ -372,12 +375,14 @@ void qsa_prepare(const QsaProjectionView& projected, const QsaPrepareParameters&
     qsa_require_contiguous(cache.k_pages, "key cache must be contiguous");
     qsa_require_contiguous(cache.v_pages, "value cache must be contiguous");
     qsa_require_contiguous(cache.index_k_pages, "index key cache must be contiguous");
-    qsa_require_contiguous(cache.page_table, "page table must be contiguous");
+    qsa_require_contiguous(cache.token_page_table, "token page table must be contiguous");
+    qsa_require_contiguous(cache.page_table, "index page table must be contiguous");
     qsa_require_contiguous(records.raw_keys, "record raw keys must be contiguous");
     qsa_require_contiguous(records.rope_positions, "record rope positions must be contiguous");
     qsa_require_contiguous(records.base_positions, "record base positions must be contiguous");
 
-    const int logical_pages = cache.page_table.ne[0];
+    const int token_logical_pages = cache.token_page_table.ne[0];
+    const int index_logical_pages = cache.page_table.ne[0];
 
     const auto* query_norm = static_cast<const __nv_bfloat16*>(parameters.query_norm.data);
     const auto* key_norm = static_cast<const __nv_bfloat16*>(parameters.key_norm.data);
@@ -391,6 +396,7 @@ void qsa_prepare(const QsaProjectionView& projected, const QsaPrepareParameters&
             : nullptr;
     const auto* table_rows = static_cast<const int*>(batch.table_rows.data);
     const auto* tail_rope = static_cast<const int*>(before.first_rope.data);
+    const auto* token_page_table = static_cast<const int*>(cache.token_page_table.data);
     const auto* page_table = static_cast<const int*>(cache.page_table.data);
 
     const std::int64_t query_blocks =
@@ -430,7 +436,8 @@ void qsa_prepare(const QsaProjectionView& projected, const QsaPrepareParameters&
                                            2 * head_dim * sizeof(float), stream>>>(
             projected_key, projected_value, key_norm, positions, valid_columns, table_rows,
             tokens, batch_sz, axes, head_dim, kv_heads, parameters.rms_epsilon,
-            parameters.rotary_dim, parameters.theta, page_table, logical_pages, k_pages, v_pages);
+            parameters.rotary_dim, parameters.theta, token_page_table, token_logical_pages,
+            k_pages, v_pages);
         prepare_records_kernel<__half><<<dim3(static_cast<unsigned>(tokens),
                                               static_cast<unsigned>(batch_sz)),
                                          128, 0, stream>>>(
@@ -441,7 +448,7 @@ void qsa_prepare(const QsaProjectionView& projected, const QsaPrepareParameters&
                                               128, 2 * index_dim * sizeof(float), stream>>>(
             projected_index_key, index_key_norm, positions, valid_columns, table_rows, tail_keys,
             tail_rope, tokens, batch_sz, axes, index_dim, parameters.rotary_dim,
-            parameters.theta, parameters.rms_epsilon, page_table, logical_pages,
+            parameters.theta, parameters.rms_epsilon, page_table, index_logical_pages,
             kQsaIndexCompress, index_pages);
     } else {
         const auto* projected_query =
@@ -466,7 +473,8 @@ void qsa_prepare(const QsaProjectionView& projected, const QsaPrepareParameters&
                                                   2 * head_dim * sizeof(float), stream>>>(
             projected_key, projected_value, key_norm, positions, valid_columns, table_rows,
             tokens, batch_sz, axes, head_dim, kv_heads, parameters.rms_epsilon,
-            parameters.rotary_dim, parameters.theta, page_table, logical_pages, k_pages, v_pages);
+            parameters.rotary_dim, parameters.theta, token_page_table, token_logical_pages,
+            k_pages, v_pages);
         prepare_records_kernel<__nv_bfloat16><<<dim3(static_cast<unsigned>(tokens),
                                                      static_cast<unsigned>(batch_sz)),
                                                 128, 0, stream>>>(
@@ -477,7 +485,7 @@ void qsa_prepare(const QsaProjectionView& projected, const QsaPrepareParameters&
                                                      128, 2 * index_dim * sizeof(float), stream>>>(
             projected_index_key, index_key_norm, positions, valid_columns, table_rows, tail_keys,
             tail_rope, tokens, batch_sz, axes, index_dim, parameters.rotary_dim,
-            parameters.theta, parameters.rms_epsilon, page_table, logical_pages,
+            parameters.theta, parameters.rms_epsilon, page_table, index_logical_pages,
             kQsaIndexCompress, index_pages);
     }
     CUDA_CHECK(cudaGetLastError());

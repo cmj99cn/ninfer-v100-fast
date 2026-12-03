@@ -98,22 +98,25 @@ struct ConstQsaTailStateView {
 };
 
 /**
- * Persistent QSA cache planes and page table. All tensors are contiguous and dimension 0 fastest.
+ * Persistent QSA cache planes and page tables. All tensors are contiguous and dimension 0 fastest.
  *
- *   k_pages       BF16 [head_dim, 64, kv_heads, physical_pages]
- *   v_pages       FP16 [head_dim, 64, kv_heads, physical_pages]
- *   index_k_pages BF16 [index_head_dim, 16, index_kv_heads, physical_pages]
- *   page_table    I32 [logical_pages, table_rows]
+ *   k_pages          BF16 [head_dim, 64, kv_heads, physical_pages]
+ *   v_pages          FP16 [head_dim, 64, kv_heads, physical_pages]
+ *   index_k_pages    BF16 [index_head_dim, 16, index_kv_heads, physical_pages]
+ *   token_page_table I32 [logical_pages, table_rows]
+ *   page_table       I32 [logical_pages, table_rows]
  *
- * Main token p uses logical page p/64, row p%64; index block g uses logical page g/16, row g%16.
- * For an index block g, the first token of that block is token 4g. Every page table entry for a
- * logical page the call reads must name a valid physical page in the plane; the Op does not mask
- * out-of-range entries.
+ * Main token p uses logical page p/64, row p%64 and addresses its K/V through token_page_table.
+ * Index block g uses logical page g/16, row g%16 and addresses index.K through page_table. For an
+ * index block g, the first token of that block is token 4g. The two mappings are independent. Every
+ * page table entry for a logical page the call reads must name a valid physical page in the plane;
+ * the Op does not mask out-of-range entries.
  */
 struct QsaCacheView {
     Tensor k_pages;
     Tensor v_pages;
     Tensor index_k_pages;
+    Tensor token_page_table;
     Tensor page_table;
 };
 
@@ -174,7 +177,7 @@ struct QsaBlockSelection {
  *
  * Logical shapes:
  *   T is the call width, B the batch size; W is records.raw_keys.ne[1].
- *   The main cache planes and page table follow QsaCacheView. positions/batch and the output
+ *   The main cache planes and page tables follow QsaCacheView. positions/batch and the output
  *   tensors follow their view structs.
  *
  * Supported domain:
@@ -192,8 +195,9 @@ struct QsaBlockSelection {
  *   comparison decodes that stored word.
  *
  * Effects:
- *   Writes query, index_query, the addressed K/V/index-K cache rows, and every valid record
- *   column. before and the projection tensors are read-only and preserved.
+ *   Writes query, index_query, the addressed K/V (token_page_table) and index-K (page_table) cache
+ *   rows, and every valid record column. before and the projection tensors are read-only and
+ *   preserved.
  *
  * Workspace:
  *   None.
@@ -259,7 +263,7 @@ void qsa_indexer(const Tensor& index_query, const ConstQsaIndexCacheView& cache,
  *     attention[d,h] = sum_{j in J} softmax(score)[j] * V[d,j,kvh]
  *     out[d,h,t,b]   = BF16( attention[d,h] * sigmoid(FP32(output_gate[d,h,t,b])) )
  *   The indexer scores never enter the logits. Token j reads k_pages/v_pages at logical page j/64,
- *   row j%64. An empty J writes exact BF16 +0.
+ *   row j%64 addressed through token_page_table. An empty J writes exact BF16 +0.
  *
  * Logical shapes:
  *   query/output_gate/out activation dtype (BF16 or FP16, matching) [head_dim, q_heads, T, B];
