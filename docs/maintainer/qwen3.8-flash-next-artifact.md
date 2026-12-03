@@ -827,6 +827,19 @@ read plus GPU recompute) even while the profile is frozen, so an out-of-profile 
 and only pays the reload cost. The frozen zero-miss fast path applies only while routing stays
 inside the seeded set.
 
+The resident cache must hold the workload's hot working set. On the 2x32GB target the expert set
+does not fit beside the full 262144-token KV cache: `--expert-cache-mib 15000` gives a ~0.80 lookup
+hit and ~18-22 committed tok/s, and 20000 gives ~0.99 hit (with `--expert-mode layered`) at ~45-54.
+The fast path is to free VRAM from the KV cache (keep a small resident span, as the layer-split
+engines do) and use `--expert-cache-mib 22500`: with a small resident KV (an 8192-token
+`--max-context` in the benchmark) the static profile reaches ~0.9995 hit and ~62-64 committed tok/s
+at zero miss. Serving the full 262144-token capacity therefore requires paging the KV beyond a small
+resident span; without that paging the expert cache stays smaller and the hit rate and throughput
+drop. This is the current zero-miss ceiling; the historical 70.54 figure was an earlier
+workload/configuration, and going higher needs per-operator work. The profile is workload-specific:
+regenerate it with `NINFER_EXPERT_PROFILE_DUMP=PATH` on a representative decode run and merge the
+per-rank `PATH.rank0`/`PATH.rank1` dumps (each line `layer global_expert_id count`, misses included).
+
 The public Engine route is wired for this two-rank package. One Engine owns one resident model on
 `devices = {0, 1}`, admits one active request, and runs the text trunk eagerly; it does not plan a
 mixed decode unit and does not retain lanes across requests. The 262144-token profile uses

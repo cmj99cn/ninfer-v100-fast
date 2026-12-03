@@ -303,7 +303,7 @@ void ExpertCache::dump_profile(const std::filesystem::path& profile) {
     for (std::uint32_t layer = 0; layer < kTextLayers; ++layer) {
         for (std::uint32_t expert = 0; expert < kRankExperts; ++expert) {
             const std::uint64_t count = access_counts_[static_cast<std::size_t>(key(layer, expert))];
-            if (count != 0) { entries.push_back({layer, expert, count}); }
+            if (count != 0) { entries.push_back({layer, expert_begin_ + expert, count}); }
         }
     }
 
@@ -412,6 +412,8 @@ std::optional<std::uint32_t> ExpertCache::find(std::uint32_t layer, std::uint32_
 
 std::uint32_t ExpertCache::load(std::uint32_t layer, std::uint32_t expert) {
     ++stats_.lookups;
+    // Count every routed expert (misses included) so dump_profile can rank the true hot set.
+    ++access_counts_[static_cast<std::size_t>(key(layer, expert))];
     const auto slot = slot_of_[key(layer, expert)];
     if (slot >= 0) {
         ++stats_.hits;

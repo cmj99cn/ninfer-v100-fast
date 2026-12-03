@@ -41,6 +41,7 @@ struct Options {
     std::vector<TokenId> prompt{kPrompt.begin(), kPrompt.end()};
     std::vector<std::uint32_t> cases{512, 3700, 15000, 59000};
     std::uint32_t decode_tokens = 32;
+    std::uint32_t max_context = kKvCapacity;
     int reps                    = 2;
     int warmup                  = 1;
     std::uint32_t prefill_chunk = kPrefillChunk;
@@ -127,6 +128,8 @@ Options parse_options(int argc, char** argv) {
             options.cases = parse_u32_list(next());
         } else if (arg == "--decode-tokens") {
             options.decode_tokens = static_cast<std::uint32_t>(std::stoul(next()));
+        } else if (arg == "--max-context") {
+            options.max_context = static_cast<std::uint32_t>(std::stoul(next()));
         } else if (arg == "--reps") {
             options.reps = std::stoi(next());
         } else if (arg == "--warmup") {
@@ -202,8 +205,8 @@ EngineOptions engine_options(const Options& options) {
     engine.device           = 0;
     engine.tp               = 2;
     engine.devices          = {0, 1};
-    engine.max_context      = kKvCapacity;
-    engine.kv_capacity      = ninfer::KvCapacityPolicy::explicit_capacity(kKvCapacity);
+    engine.max_context      = options.max_context;
+    engine.kv_capacity      = ninfer::KvCapacityPolicy::explicit_capacity(options.max_context);
     engine.max_concurrency  = kMaxConcurrency;
     engine.prefill_chunk    = options.prefill_chunk;
     engine.use_cuda_graph   = options.graph;

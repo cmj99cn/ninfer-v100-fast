@@ -505,6 +505,15 @@ ExpertRuntime::ExpertRuntime(const std::filesystem::path& artifact_path, int dev
 }
 
 ExpertRuntime::~ExpertRuntime() {
+    // Env-gated hot-expert profile dump for regenerating the residency seed:
+    // NINFER_EXPERT_PROFILE_DUMP=PATH writes PATH.rank<r> with global expert ids.
+    if (const char* dump = std::getenv("NINFER_EXPERT_PROFILE_DUMP"); dump != nullptr && *dump != '\0') {
+        try {
+            const int rank = static_cast<int>(expert_begin_ / kRankExperts);
+            cache_.dump_profile(std::string(dump) + ".rank" + std::to_string(rank));
+        } catch (...) {
+        }
+    }
     const ScopedDevice scope(device_);
     if (prewarmer_ != nullptr) { prewarmer_->wait(); }
     if (prefetch_future_.valid()) { prefetch_future_.get(); }
