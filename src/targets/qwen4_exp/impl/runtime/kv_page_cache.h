@@ -4,6 +4,7 @@
 #include "core/device.h"
 #include "core/paged_kv_cache.h"
 #include "core/tensor.h"
+#include "ninfer/ops/qsa.h"
 
 #include <cuda_runtime_api.h>
 
@@ -72,6 +73,15 @@ public:
 
     [[nodiscard]] std::uint32_t device_pages() const noexcept { return device_pages_; }
     [[nodiscard]] std::uint32_t logical_pages() const noexcept { return logical_pages_; }
+
+    // Device residency this cache owns: both plane backings plus the logical->slot token table.
+    [[nodiscard]] std::uint64_t device_bytes() const noexcept {
+        return static_cast<std::uint64_t>(plan_.bytes) + token_table_device_.bytes;
+    }
+    // Pinned host slab backing the spilled logical pages.
+    [[nodiscard]] std::uint64_t host_bytes() const noexcept {
+        return static_cast<std::uint64_t>(tier_.host_bytes());
+    }
 
     void pin(std::uint32_t logical_page) {
         require_logical(logical_page);
@@ -154,6 +164,50 @@ public:
             changed = true;
         }
         if (changed) { upload_table(stream); }
+        validate_invariants();
+    }
+
+    // The partial tail page carried between calls. It stays pinned so the next call can append to
+    // it without a spill/restore. `retain_tail` assumes the caller already holds exactly one pin on
+    // the page; `release_tail` drops that pin.
+    [[nodiscard]] std::int32_t pinned_tail() const noexcept { return pinned_tail_; }
+
+    void retain_tail(std::uint32_t logical_page) {
+        require_logical(logical_page);
+        if (pin_count_[logical_page] != 1) {
+            throw std::logic_error("QSA page cache retained a tail without exactly one pin");
+        }
+        pinned_tail_ = static_cast<std::int32_t>(logical_page);
+    }
+
+    void release_tail() {
+        if (pinned_tail_ < 0) { return; }
+        unpin(static_cast<std::uint32_t>(pinned_tail_));
+        pinned_tail_ = -1;
+    }
+
+    // Drops every device slot, host binding, pin and mapping. The logical pages become Unwritten;
+    // the pinned host slab is kept but no page references it. Same stream as every other call.
+    void reset(cudaStream_t stream) {
+        require_stream(stream);
+        // Release any stale host-slot ownership recorded on the device slots before the slots are
+        // reused by a fresh request.
+        for (std::uint32_t slot = 0; slot < device_pages_; ++slot) {
+            tier_.mark_device_resident(static_cast<std::int32_t>(slot));
+            logical_of_slot_[slot] = -1;
+            slot_last_used_[slot]  = 0;
+        }
+        for (std::uint32_t page = 0; page < logical_pages_; ++page) {
+            state_[page]            = KvPageState::Unwritten;
+            slot_of_[page]          = -1;
+            token_table_host_[page] = -1;
+            pin_count_[page]        = 0;
+        }
+        clock_        = 0;
+        pinned_tail_  = -1;
+        spill_count_  = 0;
+        restore_count_ = 0;
+        upload_table(stream);
         validate_invariants();
     }
 
@@ -380,8 +434,119 @@ private:
     std::uint32_t logical_pages_  = 0;
     std::uint32_t device_pages_   = 0;
     cudaStream_t stream_          = nullptr;
+    std::int32_t pinned_tail_     = -1;
     std::uint64_t spill_count_    = 0;
     std::uint64_t restore_count_  = 0;
 };
+
+// One consecutive run of attention rows whose requested logical pages, together with the pinned
+// write span, fit in the device slot budget.
+struct QsaAttentionGroup {
+    std::uint32_t begin = 0;
+    std::uint32_t end   = 0;
+    std::vector<std::uint32_t> pages;
+};
+
+// Splits `rows` into consecutive groups whose K/V page union (seeded with `write_pages`) fits in
+// `device_pages`. A single row must fit; a row union touching more pages than the device budget
+// throws std::logic_error. `counts` is [rows], `selection` is [selection_capacity, rows] (row-major
+// by row), and `positions` is [rows]. The returned `pages` are unique but not sorted; every group
+// includes the write pages.
+[[nodiscard]] inline std::vector<QsaAttentionGroup> plan_qsa_attention_groups(
+    std::span<const std::uint32_t> write_pages, std::span<const std::int32_t> counts,
+    std::span<const std::int32_t> selection, std::span<const std::int32_t> positions,
+    std::uint32_t rows, std::uint32_t selection_capacity, std::uint32_t logical_pages,
+    std::uint32_t device_pages) {
+    if (device_pages == 0) {
+        throw std::invalid_argument("QSA attention grouping requires a positive device page budget");
+    }
+    if (counts.size() < rows || positions.size() < rows ||
+        selection.size() < static_cast<std::size_t>(selection_capacity) * rows) {
+        throw std::invalid_argument("QSA attention grouping host metadata is too short");
+    }
+    for (const std::uint32_t page : write_pages) {
+        if (page >= logical_pages) {
+            throw std::invalid_argument("QSA attention grouping write page is out of range");
+        }
+    }
+
+    std::vector<std::uint32_t> mark(static_cast<std::size_t>(logical_pages), 0);
+    std::uint32_t stamp = 0;
+    std::vector<std::uint32_t> union_pages;
+    std::vector<std::uint32_t> row_pages;
+    std::vector<QsaAttentionGroup> groups;
+
+    const auto begin_group = [&] {
+        ++stamp;
+        union_pages.clear();
+        for (const std::uint32_t page : write_pages) {
+            if (mark[page] != stamp) {
+                mark[page] = stamp;
+                union_pages.push_back(page);
+            }
+        }
+    };
+
+    std::uint32_t group_begin = 0;
+    begin_group();
+    for (std::uint32_t t = 0; t < rows; ++t) {
+        const std::int32_t count = counts[t];
+        if (count < 0 || count > static_cast<std::int32_t>(selection_capacity)) {
+            throw std::invalid_argument("QSA attention grouping count is out of range");
+        }
+        row_pages.clear();
+        const std::size_t base = static_cast<std::size_t>(selection_capacity) * t;
+        for (std::int32_t i = 0; i < count; ++i) {
+            const std::int32_t block = selection[base + static_cast<std::size_t>(i)];
+            if (block < 0) {
+                throw std::invalid_argument("QSA attention grouping selection is negative");
+            }
+            const std::uint32_t page =
+                static_cast<std::uint32_t>(block) / static_cast<std::uint32_t>(ops::kQsaIndexBlockPageSize);
+            if (page >= logical_pages) {
+                throw std::invalid_argument("QSA attention grouping selection page is out of range");
+            }
+            row_pages.push_back(page);
+        }
+        const std::int32_t position = positions[t];
+        if (position < 0) {
+            throw std::invalid_argument("QSA attention grouping position is negative");
+        }
+        const std::uint32_t tail_page =
+            static_cast<std::uint32_t>(position) / static_cast<std::uint32_t>(ops::kQsaTokenPageSize);
+        if (tail_page >= logical_pages) {
+            throw std::invalid_argument("QSA attention grouping tail page is out of range");
+        }
+        row_pages.push_back(tail_page);
+        std::sort(row_pages.begin(), row_pages.end());
+        row_pages.erase(std::unique(row_pages.begin(), row_pages.end()), row_pages.end());
+
+        std::size_t new_pages = 0;
+        for (const std::uint32_t page : row_pages) {
+            if (mark[page] != stamp) { ++new_pages; }
+        }
+        if (t > group_begin && union_pages.size() + new_pages > device_pages) {
+            groups.push_back(QsaAttentionGroup{group_begin, t, union_pages});
+            group_begin = t;
+            begin_group();
+            new_pages = 0;
+            for (const std::uint32_t page : row_pages) {
+                if (mark[page] != stamp) { ++new_pages; }
+            }
+        }
+        for (const std::uint32_t page : row_pages) {
+            if (mark[page] != stamp) {
+                mark[page] = stamp;
+                union_pages.push_back(page);
+            }
+        }
+        if (union_pages.size() > device_pages) {
+            throw std::logic_error(
+                "a QSA attention row exceeds the device page budget; the resident floor is too small");
+        }
+    }
+    if (rows > group_begin) { groups.push_back(QsaAttentionGroup{group_begin, rows, union_pages}); }
+    return groups;
+}
 
 } // namespace ninfer::targets::qwen4_exp::detail

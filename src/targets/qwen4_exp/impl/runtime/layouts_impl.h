@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ninfer/ops/qsa.h"
 #include "targets/qwen4_exp/impl/runtime/layouts.h"
 #include "targets/qwen4_exp/impl/runtime/workspace_recipe.h"
 
@@ -32,20 +33,17 @@ make_sequence_planner_impl(DeviceContext& device, const EngineOptions& options,
             "qwen4_exp family serves one active request; EngineOptions.max_concurrency must be 1");
     }
     // A host-tier budget without a resident split has nothing to size and would be silently
-    // ignored; reject it explicitly. The host tier itself is not active yet.
+    // ignored; reject it explicitly.
     if (options.kv_host_mib != 0 && options.kv_resident_tokens == 0) {
-        throw std::invalid_argument(
-            "kv_host_mib requires kv_resident_tokens; the KV host tier is not active yet");
+        throw std::invalid_argument("kv_host_mib requires kv_resident_tokens");
     }
-    // M2 decouples the device-resident KV extent from admitted capacity but does not yet activate
-    // host-tier paging, so the paths that would need to restore/evict through the host tier stay
-    // rejected until that plumbing lands.
+    // M2 hosts speculative/provisional KV and prefix publish/restore on device only. Enabling the
+    // KV host tier together with either path is rejected until the M4 integrations.
     if (options.kv_resident_tokens != 0 &&
         (options.speculative.backend != SpeculativeBackend::None ||
          options.prefix_cache.enabled)) {
         throw std::invalid_argument(
-            "kv_resident_tokens requires speculative decoding and prefix caching to be disabled "
-            "until KV host-tier paging is activated");
+            "kv_resident_tokens requires speculative decoding and prefix caching to be disabled");
     }
 
     auto planner = std::make_unique<qwen4_exp::detail::SequencePlannerImpl<Variant>>();
@@ -55,6 +53,7 @@ make_sequence_planner_impl(DeviceContext& device, const EngineOptions& options,
         .max_concurrency = options.max_concurrency,
         .prefill_chunk   = static_cast<std::uint32_t>(
             align_up(options.prefill_chunk, kPrefillChunkAlignment)),
+        .host_mib        = options.kv_host_mib,
         .device          = device.device,
         .tp              = options.tp,
     };
@@ -64,10 +63,18 @@ make_sequence_planner_impl(DeviceContext& device, const EngineOptions& options,
     const std::uint32_t maximum_groups =
         std::max(minimum_groups, groups_for(kMaximumContext, Variant::kv_page_tokens));
 
+    // One row can select up to kQsaSelectionCapacity blocks, each a distinct logical page; the
+    // write span and its tail add the chunk footprint. Keep the device extent at or above this so a
+    // grouped attention launch always has a slot for every page it pins.
+    const std::uint32_t resident_floor =
+        std::min<std::uint32_t>(ops::kQsaSelectionCapacity, maximum_groups) +
+        groups_for(planner->inputs.prefill_chunk, Variant::kv_page_tokens) + 2U;
+
     planner->curve = runtime::SequenceCapacityCurve{
         .main_page_tokens                   = Variant::kv_page_tokens,
         .minimum_main_page_groups           = minimum_groups,
         .maximum_main_page_groups           = maximum_groups,
+        .minimum_resident_main_page_groups  = resident_floor,
         .minimum_device_reservation_bytes   = Variant::minimum_device_reservation_bytes +
                                               static_cast<std::size_t>(minimum_groups - 1) *
                                                   Variant::bytes_per_additional_main_page_group,
@@ -97,6 +104,7 @@ finalize_sequence_plan_impl(std::unique_ptr<qwen4_exp::detail::SequencePlannerIm
     plan->kv_capacity     = curve.resolved_tokens(main_page_groups);
     plan->main_page_groups = main_page_groups;
     plan->resident_page_groups = resident_page_groups;
+    plan->host_mib         = planner->inputs.host_mib;
     plan->max_concurrency = planner->inputs.max_concurrency;
     plan->prefill_chunk   = planner->inputs.prefill_chunk;
     plan->device          = planner->inputs.device;

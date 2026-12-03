@@ -137,6 +137,10 @@ struct SequenceCapacityCurve {
     std::uint32_t main_page_tokens                   = 0;
     std::uint32_t minimum_main_page_groups           = 0;
     std::uint32_t maximum_main_page_groups           = 0;
+    // Safe lower bound for a device-resident extent below the logical plan. The active request's
+    // selection union, write span, and tail must fit in this many device page groups. `0` disables
+    // the floor and leaves the logical extent untouched.
+    std::uint32_t minimum_resident_main_page_groups  = 0;
     std::size_t minimum_device_reservation_bytes     = 0;
     std::size_t bytes_per_additional_main_page_group = 0;
 

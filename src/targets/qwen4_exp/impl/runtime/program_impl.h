@@ -180,7 +180,7 @@ ProgramImplCore::ProgramImplCore(const std::array<const ModelView*, kMaximumDevi
             *execution_.dev[slot], *models_[slot],
             std::max<std::uint32_t>(plan_->kv_capacity, plan_->capacity),
             std::max<std::uint32_t>(plan_->prefill_chunk, 1), execution_.tp, rank, replay_width,
-            plan_->resident_page_groups);
+            plan_->resident_page_groups, plan_->host_mib);
         activation_arenas_[slot] =
             std::make_unique<WorkspaceArena>(std::max<std::size_t>(plan_->activation_capacity_bytes, 1));
         work_arenas_[slot] =
@@ -210,7 +210,10 @@ ProgramImplCore::ProgramImplCore(const std::array<const ModelView*, kMaximumDevi
         mtp_stats_.backend      = SpeculativeBackend::Mtp;
         mtp_stats_.enabled      = true;
         mtp_stats_.draft_window = mtp_draft_window_;
-    } else if (options_.use_cuda_graph && !dflash2_enabled) {
+    } else if (options_.use_cuda_graph && !dflash2_enabled &&
+               plan_->resident_page_groups >= plan_->main_page_groups) {
+        // The host-tier QSA path inspects selected pages on the host and issues page-in copies per
+        // group; neither is capturable. The active decode path is eager by construction.
         graph_ = std::make_unique<GraphDecodeController>(
             execution_, state_ptrs_, activation_ptrs_, workspace_ptrs_, execution_.tp);
     }

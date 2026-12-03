@@ -14,6 +14,7 @@ struct SequencePlanningInputs {
     std::uint32_t capacity        = 0;
     std::uint32_t max_concurrency = 1;
     std::uint32_t prefill_chunk   = 0;
+    std::uint32_t host_mib        = 0;
     int device                    = 0;
     int tp                        = 1;
 };
@@ -31,6 +32,9 @@ struct SequencePlanImpl<NINFER_QWEN4EXP_VARIANT> {
     // Device-resident Main KV extent. Equal to `main_page_groups` unless the caller decoupled the
     // device budget from the admitted logical capacity; `capacity`/`kv_capacity` stay logical.
     std::uint32_t resident_page_groups     = 0;
+    // Pinned host slab budget for the KV host tier, per rank. `0` sizes each QSA layer's slab for
+    // every logical page.
+    std::uint32_t host_mib                 = 0;
     std::uint32_t max_concurrency          = 1;
     std::uint32_t prefill_chunk            = 0;
     int device                             = 0;

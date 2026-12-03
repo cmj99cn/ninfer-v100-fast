@@ -194,12 +194,17 @@ inline TextState::TextState(DeviceContext& device, const ModelView& model,
 inline TextState::TextState(DeviceContext& device, const ModelView& model,
                             std::uint32_t kv_capacity_tokens, std::uint32_t forward_tokens,
                             int tp, int rank, std::uint32_t replay_width,
-                            std::uint32_t device_page_groups)
+                            std::uint32_t device_page_groups, std::uint32_t host_mib)
     : device_scope_(device.device), ple_source_(model.ple.rows), device_(device.device),
       rank_(rank), stream_(device.stream),
       layers_(model.loaded_layers), forward_tokens_(forward_tokens == 0 ? 1 : forward_tokens),
-      pages_(kv_device_page_count(kv_capacity_tokens, Variant::kv_page_tokens,
-                                  device_page_groups)),
+      logical_pages_(
+          kv_page_extent(kv_capacity_tokens, Variant::kv_page_tokens, device_page_groups)
+              .logical_pages),
+      device_pages_(
+          kv_page_extent(kv_capacity_tokens, Variant::kv_page_tokens, device_page_groups)
+              .device_pages),
+      host_tier_active_(device_pages_ < logical_pages_),
       kv_heads_(TextConfig::kv_heads / tp),
       gdn_key_heads_(TextConfig::gdn_key_heads / tp),
       gdn_value_heads_(TextConfig::gdn_value_heads / tp),
@@ -208,9 +213,9 @@ inline TextState::TextState(DeviceContext& device, const ModelView& model,
       gdn_layers_(layers_), gdn_index_(layers_),
       qsa_layers_(std::max<std::int32_t>(1, count_qsa_layers(layers_))),
       qsa_slot_of_(layers_, -1),
-      qsa_page_bytes_(static_cast<std::size_t>(kHeadDim) * 64 * kv_heads_ * pages_ * 2),
+      qsa_page_bytes_(static_cast<std::size_t>(kHeadDim) * 64 * kv_heads_ * logical_pages_ * 2),
       qsa_index_page_bytes_(static_cast<std::size_t>(TextConfig::index_head_dim) * 16 *
-                            TextConfig::index_kv_heads * pages_ * 2),
+                            TextConfig::index_kv_heads * logical_pages_ * 2),
       qsa_tail_bytes_(static_cast<std::size_t>(TextConfig::index_head_dim) * 4 * kBatch * 2),
       qsa_tail_rope_bytes_(3 * kBatch * 4),
       conv_kernels_(layers_ * static_cast<std::size_t>(conv_channels_) * 4 * 2),
@@ -221,10 +226,12 @@ inline TextState::TextState(DeviceContext& device, const ModelView& model,
       gdn_replay_plan_(plan_text_gdn_replay_records(conv_channels_, gdn_key_heads_,
                                                    gdn_value_heads_, replay_width)),
       gdn_replay_backing_(gdn_replay_plan_.backing_bytes),
-      k_pages_(qsa_page_bytes_ * static_cast<std::size_t>(qsa_layers_)),
-      v_pages_(qsa_page_bytes_ * static_cast<std::size_t>(qsa_layers_)),
+      k_pages_(host_tier_active_ ? 0
+                                 : qsa_page_bytes_ * static_cast<std::size_t>(qsa_layers_)),
+      v_pages_(host_tier_active_ ? 0
+                                 : qsa_page_bytes_ * static_cast<std::size_t>(qsa_layers_)),
       index_k_pages_(qsa_index_page_bytes_ * static_cast<std::size_t>(qsa_layers_)),
-      page_table_(pages_ * 4),
+      page_table_(logical_pages_ * 4),
       tail_raw_keys_(qsa_tail_bytes_ * static_cast<std::size_t>(qsa_layers_)),
       tail_first_rope_(qsa_tail_rope_bytes_ * static_cast<std::size_t>(qsa_layers_)),
       after_raw_keys_(qsa_tail_bytes_),
@@ -331,14 +338,39 @@ inline TextState::TextState(DeviceContext& device, const ModelView& model,
                      2 * key_width);
     }
     gdn_layers_.resize(gdn);
-    std::vector<std::int32_t> table(pages_);
-    for (std::size_t page = 0; page < pages_; ++page) {
+    std::vector<std::int32_t> table(logical_pages_);
+    for (std::size_t page = 0; page < logical_pages_; ++page) {
         table[page] = static_cast<std::int32_t>(page);
     }
-    page_table_.copy_from_host(table.data(), pages_ * 4);
+    page_table_.copy_from_host(table.data(), logical_pages_ * 4);
     CUDA_CHECK(cudaStreamCreateWithFlags(&ple_stream_, cudaStreamNonBlocking));
     CUDA_CHECK(cudaEventCreateWithFlags(&ple_ready_, cudaEventDisableTiming));
     ple_workers_ = std::make_unique<HostWorkerPool>(1, 2);
+    if (host_tier_active_) {
+        std::uint32_t per_layer_host_mib = 0;
+        if (host_mib != 0) {
+            per_layer_host_mib = host_mib / static_cast<std::uint32_t>(qsa_layers_);
+            if (per_layer_host_mib == 0) {
+                throw std::invalid_argument(
+                    "kv_host_mib is too small for the number of QSA layers");
+            }
+        }
+        qsa_page_caches_.reserve(static_cast<std::size_t>(qsa_layers_));
+        for (std::int32_t slot = 0; slot < qsa_layers_; ++slot) {
+            qsa_page_caches_.push_back(std::make_unique<QsaPageCache>(
+                kHeadDim, kv_heads_, static_cast<std::uint32_t>(logical_pages_), device_pages_,
+                per_layer_host_mib, stream_));
+        }
+        qsa_selection_host_ = std::make_unique<PinnedHostBuffer>(
+            static_cast<std::size_t>(TextConfig::index_block_budget) * forward_tokens_ *
+            kBatch * sizeof(std::int32_t));
+        qsa_counts_host_ = std::make_unique<PinnedHostBuffer>(forward_tokens_ * kBatch *
+                                                              sizeof(std::int32_t));
+        qsa_positions_host_ = std::make_unique<PinnedHostBuffer>(forward_tokens_ * kBatch *
+                                                                 sizeof(std::int32_t));
+        qsa_valid_columns_host_ =
+            std::make_unique<PinnedHostBuffer>(kBatch * sizeof(std::int32_t));
+    }
     reset();
 }
 
@@ -378,12 +410,13 @@ inline void TextState::reset() {
     ple_history_.fill_async(0, stream_);
     ple_rows_.fill_async(0, stream_);
     ple_staged_rows_.fill_async(0, stream_);
+    for (auto& cache : qsa_page_caches_) { cache->reset(stream_); }
     {
-        std::vector<std::int32_t> table(pages_);
-        for (std::size_t page = 0; page < pages_; ++page) {
+        std::vector<std::int32_t> table(logical_pages_);
+        for (std::size_t page = 0; page < logical_pages_; ++page) {
             table[page] = static_cast<std::int32_t>(page);
         }
-        page_table_.copy_from_host(table.data(), pages_ * 4);
+        page_table_.copy_from_host(table.data(), logical_pages_ * 4);
     }
     CUDA_CHECK(cudaStreamSynchronize(stream_));
     next_position_ = 0;
@@ -596,7 +629,13 @@ inline std::optional<std::size_t> TextState::gdn_state_index(std::size_t layer) 
 inline std::size_t TextState::gdn_state_entries() const noexcept { return gdn_layers_.size(); }
 
 inline std::uint64_t TextState::kv_payload_bytes() const noexcept {
-    return static_cast<std::uint64_t>(k_pages_.bytes) + v_pages_.bytes + index_k_pages_.bytes +
+    std::uint64_t token_kv_bytes = static_cast<std::uint64_t>(k_pages_.bytes) + v_pages_.bytes;
+    if (host_tier_active_) {
+        // The per-layer page caches own the device K/V slots and the logical->slot token table.
+        token_kv_bytes = 0;
+        for (const auto& cache : qsa_page_caches_) { token_kv_bytes += cache->device_bytes(); }
+    }
+    return token_kv_bytes + index_k_pages_.bytes +
            page_table_.bytes + tail_raw_keys_.bytes + tail_first_rope_.bytes +
            after_raw_keys_.bytes + after_first_rope_.bytes + record_raw_keys_.bytes +
            record_rope_positions_.bytes + record_base_positions_.bytes;
@@ -625,20 +664,82 @@ inline std::int32_t TextState::qsa_slot(std::size_t layer) const {
 }
 
 inline ops::QsaCacheView TextState::cache(std::int32_t slot) const {
-    const std::int32_t pages = static_cast<std::int32_t>(pages_);
-    const std::size_t base = static_cast<std::size_t>(slot) * qsa_page_bytes_;
+    const std::int32_t pages = static_cast<std::int32_t>(logical_pages_);
     const std::size_t index_base = static_cast<std::size_t>(slot) * qsa_index_page_bytes_;
+    Tensor index_k_pages = Tensor(static_cast<std::byte*>(index_k_pages_.p) + index_base,
+                                  DType::BF16,
+                                  {TextConfig::index_head_dim, 16, TextConfig::index_kv_heads, pages});
+    Tensor index_page_table = Tensor(page_table_.p, DType::I32, {pages, kBatch});
+    if (!host_tier_active_) {
+        const std::size_t base = static_cast<std::size_t>(slot) * qsa_page_bytes_;
+        return ops::QsaCacheView{
+            .k_pages          = Tensor(static_cast<std::byte*>(k_pages_.p) + base, DType::BF16,
+                                       {kHeadDim, 64, kv_heads_, pages}),
+            .v_pages          = Tensor(static_cast<std::byte*>(v_pages_.p) + base, DType::FP16,
+                                       {kHeadDim, 64, kv_heads_, pages}),
+            .index_k_pages    = index_k_pages,
+            .token_page_table = index_page_table,
+            .page_table       = index_page_table,
+        };
+    }
+    const QsaPageCache& page_cache = *qsa_page_caches_.at(static_cast<std::size_t>(slot));
     return ops::QsaCacheView{
-        .k_pages          = Tensor(static_cast<std::byte*>(k_pages_.p) + base, DType::BF16,
-                                   {kHeadDim, 64, kv_heads_, pages}),
-        .v_pages          = Tensor(static_cast<std::byte*>(v_pages_.p) + base, DType::FP16,
-                                   {kHeadDim, 64, kv_heads_, pages}),
-        .index_k_pages    = Tensor(static_cast<std::byte*>(index_k_pages_.p) + index_base,
-                                   DType::BF16,
-                                   {TextConfig::index_head_dim, 16, TextConfig::index_kv_heads, pages}),
-        .token_page_table = Tensor(page_table_.p, DType::I32, {pages, kBatch}),
-        .page_table       = Tensor(page_table_.p, DType::I32, {pages, kBatch}),
+        .k_pages          = page_cache.k_pages(),
+        .v_pages          = page_cache.v_pages(),
+        .index_k_pages    = index_k_pages,
+        .token_page_table = page_cache.token_page_table(),
+        .page_table       = index_page_table,
     };
+}
+
+inline QsaPageCache* TextState::qsa_page_cache(std::int32_t slot) const noexcept {
+    if (!host_tier_active_ || slot < 0 ||
+        static_cast<std::size_t>(slot) >= qsa_page_caches_.size()) {
+        return nullptr;
+    }
+    return qsa_page_caches_[static_cast<std::size_t>(slot)].get();
+}
+
+inline std::int32_t* TextState::qsa_host_counts() const noexcept {
+    return qsa_counts_host_ == nullptr
+               ? nullptr
+               : static_cast<std::int32_t*>(qsa_counts_host_->data());
+}
+
+inline std::int32_t* TextState::qsa_host_selection() const noexcept {
+    return qsa_selection_host_ == nullptr
+               ? nullptr
+               : static_cast<std::int32_t*>(qsa_selection_host_->data());
+}
+
+inline std::int32_t* TextState::qsa_host_positions() const noexcept {
+    return qsa_positions_host_ == nullptr
+               ? nullptr
+               : static_cast<std::int32_t*>(qsa_positions_host_->data());
+}
+
+inline std::int32_t* TextState::qsa_host_valid_columns() const noexcept {
+    return qsa_valid_columns_host_ == nullptr
+               ? nullptr
+               : static_cast<std::int32_t*>(qsa_valid_columns_host_->data());
+}
+
+inline std::uint64_t TextState::qsa_host_bytes() const noexcept {
+    std::uint64_t bytes = 0;
+    for (const auto& cache : qsa_page_caches_) { bytes += cache->host_bytes(); }
+    return bytes;
+}
+
+inline std::uint64_t TextState::qsa_spill_count() const noexcept {
+    std::uint64_t count = 0;
+    for (const auto& cache : qsa_page_caches_) { count += cache->spill_count(); }
+    return count;
+}
+
+inline std::uint64_t TextState::qsa_restore_count() const noexcept {
+    std::uint64_t count = 0;
+    for (const auto& cache : qsa_page_caches_) { count += cache->restore_count(); }
+    return count;
 }
 
 inline ops::QsaTailStateView TextState::tail(std::int32_t) const {
@@ -1100,6 +1201,25 @@ inline void TextTrunk::run_qsa_layer(
                                        .table_rows = table_rows[slot]};
         ops::QsaRawRecordWriteView records = qsa_state.records;
         const ops::QsaCacheView& cache = qsa_state.cache;
+        QsaPageCache* const page_cache = qsa_state.page_cache;
+
+        // Host-tier write span: every logical page qsa_prepare stores into must be device-resident
+        // and pinned so the later grouped attention can still read those bytes.
+        std::uint32_t write_last = 0;
+        std::vector<std::uint32_t> write_pages;
+        if (page_cache != nullptr) {
+            const std::uint32_t write_first =
+                qsa_state.write_base / static_cast<std::uint32_t>(ops::kQsaTokenPageSize);
+            write_last = (qsa_state.write_base + static_cast<std::uint32_t>(T) - 1U) /
+                         static_cast<std::uint32_t>(ops::kQsaTokenPageSize);
+            write_pages.reserve(static_cast<std::size_t>(write_last - write_first) + 1U);
+            page_cache->release_tail();
+            for (std::uint32_t page = write_first; page <= write_last; ++page) {
+                page_cache->pin(page);
+                write_pages.push_back(page);
+            }
+            page_cache->ensure_write_pages(write_pages, stream_for(rank));
+        }
 
         NINFER_QWEN4EXP_DIAG_OP_BEGIN("qsa_prep");
         ops::qsa_prepare(ops::QsaProjectionView{query, key, value, index_query, index_key},
@@ -1123,8 +1243,83 @@ inline void TextTrunk::run_qsa_layer(
         Tensor attention =
             activations_[slot]->alloc(kTextActivationDtype, {kHeadDim, query_heads, T, kBatch});
         NINFER_QWEN4EXP_DIAG_OP_BEGIN("qsa_attn");
-        ops::qsa_sparse_gqa(rotated_query, output_gate, cache, batch, selected,
-                            static_cast<std::uint32_t>(T), workspace_, attention, stream_for(rank));
+        if (page_cache == nullptr) {
+            ops::qsa_sparse_gqa(rotated_query, output_gate, cache, batch, selected,
+                                static_cast<std::uint32_t>(T), workspace_, attention,
+                                stream_for(rank));
+        } else {
+            if (batch.positions.ne[1] != 1) {
+                throw std::logic_error(
+                    "QSA host-tier paging requires a single rotary-position axis");
+            }
+            const std::size_t rows = static_cast<std::size_t>(T);
+            if (static_cast<std::uint32_t>(T) > qsa_state.host_capacity_tokens) {
+                throw std::logic_error("QSA host-tier round exceeds the pinned staging width");
+            }
+            CUDA_CHECK(cudaMemcpyAsync(qsa_state.host_counts, selected.counts.data,
+                                       rows * sizeof(std::int32_t), cudaMemcpyDeviceToHost,
+                                       stream_for(rank)));
+            CUDA_CHECK(cudaMemcpyAsync(
+                qsa_state.host_selection, selected.selection.data,
+                rows * static_cast<std::size_t>(selected.selection.ne[0]) * sizeof(std::int32_t),
+                cudaMemcpyDeviceToHost, stream_for(rank)));
+            CUDA_CHECK(cudaMemcpyAsync(qsa_state.host_positions, batch.positions.data,
+                                       rows * sizeof(std::int32_t), cudaMemcpyDeviceToHost,
+                                       stream_for(rank)));
+            const bool has_valid_columns = batch.valid_columns.data != nullptr;
+            if (has_valid_columns) {
+                CUDA_CHECK(cudaMemcpyAsync(qsa_state.host_valid_columns,
+                                           batch.valid_columns.data, sizeof(std::int32_t),
+                                           cudaMemcpyDeviceToHost, stream_for(rank)));
+            }
+            CUDA_CHECK(cudaStreamSynchronize(stream_for(rank)));
+            std::uint32_t live = static_cast<std::uint32_t>(T);
+            if (has_valid_columns) {
+                live = std::min<std::uint32_t>(
+                    live, static_cast<std::uint32_t>(qsa_state.host_valid_columns[0]));
+            }
+            const std::uint32_t selection_capacity =
+                static_cast<std::uint32_t>(selected.selection.ne[0]);
+            const std::vector<QsaAttentionGroup> groups = plan_qsa_attention_groups(
+                write_pages,
+                std::span<const std::int32_t>(qsa_state.host_counts, live),
+                std::span<const std::int32_t>(qsa_state.host_selection,
+                                              static_cast<std::size_t>(selection_capacity) * live),
+                std::span<const std::int32_t>(qsa_state.host_positions, live), live,
+                selection_capacity, static_cast<std::uint32_t>(cache.token_page_table.ne[0]),
+                page_cache->device_pages());
+            for (const QsaAttentionGroup& group : groups) {
+                const std::int32_t begin = static_cast<std::int32_t>(group.begin);
+                const std::int32_t count = static_cast<std::int32_t>(group.end - group.begin);
+                for (const std::uint32_t page : group.pages) { page_cache->pin(page); }
+                page_cache->ensure_attention_pages(group.pages, stream_for(rank));
+                const ops::QsaBatchView group_batch{
+                    .positions     = batch.positions.slice(0, begin, count),
+                    .valid_columns = batch.valid_columns,
+                    .table_rows    = batch.table_rows,
+                };
+                const ops::QsaBlockSelection group_selected{
+                    .selection = selected.selection.slice(1, begin, count),
+                    .counts    = selected.counts.slice(0, begin, count),
+                };
+                Tensor group_out      = attention.slice(2, begin, count);
+                Tensor group_query    = rotated_query.slice(2, begin, count);
+                Tensor group_gate     = output_gate.slice(2, begin, count);
+                ops::qsa_sparse_gqa(group_query, group_gate, cache, group_batch, group_selected,
+                                    static_cast<std::uint32_t>(count), workspace_, group_out,
+                                    stream_for(rank));
+                for (const std::uint32_t page : group.pages) { page_cache->unpin(page); }
+            }
+            if (live < static_cast<std::uint32_t>(T)) {
+                Tensor silent = attention.slice(2, static_cast<std::int32_t>(live),
+                                                static_cast<std::int32_t>(T - live));
+                CUDA_CHECK(cudaMemsetAsync(silent.data, 0, silent.bytes(), stream_for(rank)));
+            }
+            for (const std::uint32_t page : write_pages) {
+                if (page != write_last) { page_cache->unpin(page); }
+            }
+            page_cache->retain_tail(write_last);
+        }
         NINFER_QWEN4EXP_DIAG_OP_END("qsa_attn");
         NINFER_QWEN4EXP_DIAG_MARK("qsa_attn");
 
@@ -1161,6 +1356,7 @@ inline void TextTrunk::run_qsa(std::size_t layer, std::int32_t T,
     std::array<const Weights*, kMaximumDevices> weights{};
     std::array<QsaLayerStateView, kMaximumDevices> views{};
     std::array<std::pair<TextState*, std::int32_t>, kMaximumDevices> contexts{};
+    const std::uint32_t write_base = states_[0]->next_position();
     for (int rank = 0; rank < tp_; ++rank) {
         const auto slot = static_cast<std::size_t>(rank);
         TextState& state = *states_[slot];
@@ -1174,6 +1370,13 @@ inline void TextTrunk::run_qsa(std::size_t layer, std::int32_t T,
             .after       = state.tail(qsa_slot),
             .records     = verifying() ? state.verification_records(qsa_slot, static_cast<std::size_t>(T))
                                        : state.records(static_cast<std::size_t>(T)),
+            .page_cache      = state.qsa_page_cache(qsa_slot),
+            .write_base      = write_base,
+            .host_capacity_tokens = state.qsa_host_capacity_tokens(),
+            .host_counts     = state.qsa_host_counts(),
+            .host_selection  = state.qsa_host_selection(),
+            .host_positions  = state.qsa_host_positions(),
+            .host_valid_columns = state.qsa_host_valid_columns(),
             .publish     = publish_text_qsa_tail,
             .publish_context = &contexts[slot],
         };

@@ -12,6 +12,7 @@
 #include "ninfer/ops/sampling.h"
 #include "runtime/contract/types.h"
 #include "targets/qwen4_exp/impl/runtime/instance.h"
+#include "targets/qwen4_exp/impl/runtime/kv_page_cache.h"
 
 #include <cuda_runtime.h>
 
@@ -32,6 +33,15 @@ struct QsaLayerStateView {
     ops::ConstQsaTailStateView const_tail{};
     ops::QsaTailStateView after{};
     ops::QsaRawRecordWriteView records{};
+    // Non-null only while the KV host tier is active. `write_base` is the first absolute token
+    // position of this round and the host pointers address the rank's pinned staging buffers.
+    QsaPageCache* page_cache = nullptr;
+    std::uint32_t write_base = 0;
+    std::uint32_t host_capacity_tokens = 0;
+    std::int32_t* host_counts = nullptr;
+    std::int32_t* host_selection = nullptr;
+    std::int32_t* host_positions = nullptr;
+    std::int32_t* host_valid_columns = nullptr;
     void (*publish)(void* context) = nullptr;
     void* publish_context = nullptr;
 };
@@ -103,11 +113,12 @@ public:
     TextState(DeviceContext& device, const ModelView& model, std::uint32_t kv_capacity_tokens,
               std::uint32_t forward_tokens, int tp, int rank);
     // `device_page_groups` is the device-resident Main KV extent in page groups; `0` means the
-    // logical extent derived from `kv_capacity_tokens`. Until host-tier paging is activated a
-    // device extent distinct from the logical one is rejected before any KV allocation.
+    // logical extent derived from `kv_capacity_tokens`. When it is below the logical groups the QSA
+    // token K/V planes move to per-layer host-tier page caches and `host_mib` bounds the pinned host
+    // slab (per rank across the QSA layers; `0` sizes it for every logical page).
     TextState(DeviceContext& device, const ModelView& model, std::uint32_t kv_capacity_tokens,
               std::uint32_t forward_tokens, int tp, int rank, std::uint32_t replay_width,
-              std::uint32_t device_page_groups = 0);
+              std::uint32_t device_page_groups = 0, std::uint32_t host_mib = 0);
     ~TextState();
 
     void reset();
@@ -147,6 +158,22 @@ public:
     [[nodiscard]] ops::ConstQsaTailStateView const_tail(std::int32_t slot) const;
     [[nodiscard]] ops::QsaTailStateView before_tail(std::int32_t slot) const;
     void publish_tail(std::int32_t slot);
+
+    // Non-null only while the KV host tier is active; null routes run_qsa_layer on the byte-identical
+    // device-only path. The host pointers address this rank's pinned selection/counts/positions
+    // staging and are also null when inactive.
+    [[nodiscard]] QsaPageCache* qsa_page_cache(std::int32_t slot) const noexcept;
+    [[nodiscard]] bool qsa_host_tier_active() const noexcept { return host_tier_active_; }
+    [[nodiscard]] std::int32_t* qsa_host_counts() const noexcept;
+    [[nodiscard]] std::int32_t* qsa_host_selection() const noexcept;
+    [[nodiscard]] std::int32_t* qsa_host_positions() const noexcept;
+    [[nodiscard]] std::int32_t* qsa_host_valid_columns() const noexcept;
+    [[nodiscard]] std::uint32_t qsa_host_capacity_tokens() const noexcept {
+        return static_cast<std::uint32_t>(forward_tokens_);
+    }
+    [[nodiscard]] std::uint64_t qsa_host_bytes() const noexcept;
+    [[nodiscard]] std::uint64_t qsa_spill_count() const noexcept;
+    [[nodiscard]] std::uint64_t qsa_restore_count() const noexcept;
 
     [[nodiscard]] std::int32_t kv_heads() const noexcept { return kv_heads_; }
     [[nodiscard]] std::int32_t gdn_key_heads() const noexcept { return gdn_key_heads_; }
@@ -208,7 +235,9 @@ private:
     cudaStream_t stream_         = nullptr;
     std::size_t layers_          = 0;
     std::size_t forward_tokens_  = 0;
-    std::size_t pages_           = 0;
+    std::size_t logical_pages_   = 0;
+    std::uint32_t device_pages_  = 0;
+    bool host_tier_active_       = false;
     std::int32_t kv_heads_       = 0;
     std::int32_t gdn_key_heads_  = 0;
     std::int32_t gdn_value_heads_ = 0;
@@ -221,6 +250,11 @@ private:
     std::size_t qsa_index_page_bytes_ = 0;
     std::size_t qsa_tail_bytes_ = 0;
     std::size_t qsa_tail_rope_bytes_ = 0;
+    std::vector<std::unique_ptr<QsaPageCache>> qsa_page_caches_;
+    std::unique_ptr<PinnedHostBuffer> qsa_selection_host_;
+    std::unique_ptr<PinnedHostBuffer> qsa_counts_host_;
+    std::unique_ptr<PinnedHostBuffer> qsa_positions_host_;
+    std::unique_ptr<PinnedHostBuffer> qsa_valid_columns_host_;
     std::unique_ptr<PinnedHostBuffer> ple_rows_host_;
     std::unique_ptr<PinnedHostBuffer> ple_staged_host_;
     cudaStream_t ple_stream_ = nullptr;

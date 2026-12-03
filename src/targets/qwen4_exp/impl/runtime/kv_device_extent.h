@@ -1,27 +1,37 @@
 #pragma once
 
-#include <cstddef>
 #include <cstdint>
 #include <stdexcept>
 
 namespace ninfer::targets::qwen4_exp::detail {
 
-// Device-extent guard for the KV host-tier staging step (M2 Task 3). The logical extent is the
-// historical `floor(kv_capacity_tokens / page_tokens) + 1` page count (the trailing QSA page).
-// A device page-group extent distinct from the logical one is rejected until host-tier paging is
-// activated. TextState calls this while initializing `pages_`, which is declared before every KV
-// plane and pinned-host buffer, so no KV/host allocation has happened when it throws.
-[[nodiscard]] inline std::size_t kv_device_page_count(std::uint32_t kv_capacity_tokens,
-                                                      std::uint32_t page_tokens,
-                                                      std::uint32_t device_page_groups) {
+// Logical and device-resident Main KV page counts for one rank's QSA cache.
+//
+// `logical_pages` is the historical `floor(kv_capacity_tokens / page_tokens) + 1` count (the
+// trailing QSA page). `device_pages` is the number of physical K/V page slots. When the caller does
+// not split the device extent (`device_page_groups == 0`) or the split is disabled
+// (`device_page_groups == logical_page_groups`), both are the logical count and the device-only path
+// is byte-identical to the historical layout. Otherwise the device slots are the requested
+// `device_page_groups` and the remaining logical pages live in the pinned host tier.
+struct KvPageExtent {
+    std::uint32_t logical_pages = 0;
+    std::uint32_t device_pages  = 0;
+    [[nodiscard]] bool host_tier_active() const noexcept { return device_pages < logical_pages; }
+};
+
+[[nodiscard]] inline KvPageExtent kv_page_extent(std::uint32_t kv_capacity_tokens,
+                                                 std::uint32_t page_tokens,
+                                                 std::uint32_t device_page_groups) {
     if (page_tokens == 0) { throw std::invalid_argument("KV page token count must be positive"); }
     const std::uint32_t logical_page_groups = kv_capacity_tokens / page_tokens;
-    const std::uint32_t resolved_page_groups =
-        device_page_groups == 0 ? logical_page_groups : device_page_groups;
-    if (resolved_page_groups != logical_page_groups) {
-        throw std::invalid_argument("KV host tier paging is not enabled yet");
+    const std::uint32_t logical_pages        = logical_page_groups + 1;
+    if (device_page_groups == 0 || device_page_groups == logical_page_groups) {
+        return KvPageExtent{logical_pages, logical_pages};
     }
-    return static_cast<std::size_t>(resolved_page_groups) + 1;
+    if (device_page_groups > logical_page_groups) {
+        throw std::invalid_argument("KV resident page groups exceed the logical page groups");
+    }
+    return KvPageExtent{logical_pages, device_page_groups};
 }
 
 } // namespace ninfer::targets::qwen4_exp::detail

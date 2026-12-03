@@ -153,6 +153,12 @@ KvCapacityResolution resolve_kv_capacity(const KvCapacityPolicy& policy,
             1ULL + (static_cast<std::uint64_t>(resident_tokens) - 1ULL) / curve.main_page_tokens;
         resident_pages = static_cast<std::uint32_t>(
             std::clamp<std::uint64_t>(requested, 1ULL, pages));
+        // A selected block union, the write span, and the tail must all fit on device. Clamp the
+        // requested device extent up to the target's floor, never past the logical plan.
+        if (curve.minimum_resident_main_page_groups != 0) {
+            resident_pages = std::min(
+                pages, std::max(resident_pages, curve.minimum_resident_main_page_groups));
+        }
     }
 
     // Logical and resident reservations coincide in the default path, preserving the exact bytes.

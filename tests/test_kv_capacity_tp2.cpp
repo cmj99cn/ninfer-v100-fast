@@ -323,6 +323,40 @@ int main() {
                           "symmetric resident reservation did not size to the resident extent");
     }
 
+    // -----------------------------------------------------------------------------------------
+    // 10. Device floor: a requested resident extent below the curve's safe floor is clamped up to
+    //     the floor (never past the logical plan). The floor only applies to a requested resident
+    //     split; the default `resident_tokens == 0` path is untouched.
+    // -----------------------------------------------------------------------------------------
+    {
+        ninfer::runtime::SequenceCapacityCurve curve = make_tp2_curve(kBytesPerPageInt8Tp2, 16384);
+        curve.minimum_resident_main_page_groups = 531;
+
+        const auto defaulted = ninfer::runtime::resolve_kv_capacity(
+            ninfer::KvCapacityPolicy::explicit_capacity(262144), curve, 64ULL * kGiB, 0);
+        failures += check(defaulted.resident_page_groups == defaulted.main_page_groups &&
+                              defaulted.runtime_reservation_bytes == 4ULL * kGiB,
+                          "the resident floor changed the default logical-only resolution");
+
+        const auto clamped = ninfer::runtime::resolve_kv_capacity(
+            ninfer::KvCapacityPolicy::explicit_capacity(262144), curve, 64ULL * kGiB, 32768);
+        failures += check(clamped.main_page_groups == 4096 &&
+                              clamped.resident_page_groups == 531 &&
+                              clamped.resident_resolved_tokens == 531 * kPageTokens,
+                          "a below-floor resident request was not clamped up to the device floor");
+        failures += check(clamped.runtime_reservation_bytes == 531ULL * kBytesPerPageInt8Tp2,
+                          "the clamped resident reservation did not use the floor extent");
+
+        // A floor larger than the logical plan caps at the logical plan (host tier inactive).
+        ninfer::runtime::SequenceCapacityCurve small = make_tp2_curve(kBytesPerPageInt8Tp2, 16384);
+        small.minimum_resident_main_page_groups = 100000;
+        const auto capped = ninfer::runtime::resolve_kv_capacity(
+            ninfer::KvCapacityPolicy::explicit_capacity(262144), small, 64ULL * kGiB, 32768);
+        failures += check(capped.resident_page_groups == capped.main_page_groups &&
+                              capped.runtime_reservation_bytes == 4ULL * kGiB,
+                          "a floor above the logical plan was not capped at the logical extent");
+    }
+
     if (failures == 0) { std::cout << "ok\n"; }
     return failures == 0 ? 0 : 1;
 }
