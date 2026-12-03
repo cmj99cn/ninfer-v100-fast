@@ -194,8 +194,12 @@ enum class PagedKVResidency : std::uint8_t {
  * it may not move an already host-resident page to a different slot or claim an occupied slot.
  * Restore must name the owning pair and is only valid while the page is host-resident.
  *
- * Residency is scheduling metadata only: it is updated when the copy is enqueued, so a caller that
- * relies on a page having reached the host must order the copy stream with a wait first.
+ * Residency (and ownership) is scheduling metadata only: it is updated when the copy is enqueued,
+ * on both the spill and the restore side. After either call returns, the affected device page and
+ * host slot or device slot must not be read, overwritten, or reused until that copy has completed
+ * on `stream` (sync the stream or wait on an event first). In particular, a successful restore
+ * frees the host slot immediately for bookkeeping, but reusing it before the H2D completes races
+ * with the in-flight read.
  */
 class PagedKVHostTier {
 public:
@@ -214,16 +218,17 @@ public:
     [[nodiscard]] const void* host_page_data(std::uint32_t host_page) const noexcept;
     [[nodiscard]] void* host_page_data(std::uint32_t host_page) noexcept;
 
-    // Verbatim D2H of one physical page across every storage plane. Throws std::logic_error when
-    // ownership conflicts and std::runtime_error when the copy fails (the CUDA error is cleared
-    // first); a failed copy leaves the previous ownership and residency untouched. An out-of-range
-    // page or slot throws std::out_of_range.
+    // Verbatim D2H of one physical page across every storage plane. Returns true on success and
+    // never returns false: a failed copy throws std::runtime_error (after clearing the CUDA
+    // error). Ownership conflicts throw std::logic_error; the previous ownership and residency
+    // are untouched on failure. An out-of-range page or slot throws std::out_of_range.
     [[nodiscard]] bool spill_page_to_host(std::int32_t page_id, std::uint32_t host_page,
                                           cudaStream_t stream);
 
-    // Verbatim H2D from the owning slot of a host-resident page. Throws std::logic_error for a
-    // non-host-resident page or a slot that is not the owning pair, and std::runtime_error when
-    // the copy fails (CUDA error cleared first); a failed copy keeps the page host-resident.
+    // Verbatim H2D from the owning slot of a host-resident page. Returns true on success and never
+    // returns false: a failed copy throws std::runtime_error (after clearing the CUDA error) and
+    // keeps the page host-resident. A non-host-resident page or a slot that is not the owning pair
+    // throws std::logic_error; an out-of-range page or slot throws std::out_of_range.
     [[nodiscard]] bool restore_page_from_host(std::int32_t page_id, std::uint32_t host_page,
                                               cudaStream_t stream);
 
