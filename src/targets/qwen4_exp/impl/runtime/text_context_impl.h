@@ -742,6 +742,18 @@ inline std::uint64_t TextState::qsa_restore_count() const noexcept {
     return count;
 }
 
+inline std::uint64_t TextState::qsa_lifetime_spill_count() const noexcept {
+    std::uint64_t count = 0;
+    for (const auto& cache : qsa_page_caches_) { count += cache->lifetime_spill_count(); }
+    return count;
+}
+
+inline std::uint64_t TextState::qsa_lifetime_restore_count() const noexcept {
+    std::uint64_t count = 0;
+    for (const auto& cache : qsa_page_caches_) { count += cache->lifetime_restore_count(); }
+    return count;
+}
+
 inline ops::QsaTailStateView TextState::tail(std::int32_t) const {
     return ops::QsaTailStateView{
         .raw_keys   = Tensor(after_raw_keys_.p, DType::BF16, {TextConfig::index_head_dim, 4, kBatch}),

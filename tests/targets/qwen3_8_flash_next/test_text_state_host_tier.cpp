@@ -95,6 +95,8 @@ int run(ninfer::DeviceContext& device) {
     check(state.qsa_host_bytes() > 0, "the active tier reports no pinned host bytes");
     check(state.qsa_spill_count() == 0 && state.qsa_restore_count() == 0,
           "a freshly reset host tier has non-zero spill/restore counters");
+    check(state.qsa_lifetime_spill_count() == 0 && state.qsa_lifetime_restore_count() == 0,
+          "a freshly constructed host tier has non-zero lifetime page counters");
 
     std::vector<std::int32_t> table(static_cast<std::size_t>(logical_pages));
     CUDA_CHECK(cudaMemcpy(table.data(), cache.token_page_table.data,

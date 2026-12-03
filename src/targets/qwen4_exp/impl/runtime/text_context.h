@@ -187,6 +187,8 @@ public:
     [[nodiscard]] std::uint64_t qsa_host_bytes() const noexcept;
     [[nodiscard]] std::uint64_t qsa_spill_count() const noexcept;
     [[nodiscard]] std::uint64_t qsa_restore_count() const noexcept;
+    [[nodiscard]] std::uint64_t qsa_lifetime_spill_count() const noexcept;
+    [[nodiscard]] std::uint64_t qsa_lifetime_restore_count() const noexcept;
 
     [[nodiscard]] std::int32_t kv_heads() const noexcept { return kv_heads_; }
     [[nodiscard]] std::int32_t gdn_key_heads() const noexcept { return gdn_key_heads_; }

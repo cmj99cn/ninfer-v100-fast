@@ -394,24 +394,59 @@ TokenId run_long_prompt(DeviceContext& device, const detail::Variant::ModelView&
     const std::uint32_t capacity =
         environment_u32("NINFER_FLASH_NEXT_KV_CAPACITY", tokens);
     require(capacity >= tokens, "the long prompt exceeds NINFER_FLASH_NEXT_KV_CAPACITY");
+    // Chunking is opt-in so an unset environment keeps the historical single-forward long-prompt
+    // oracle (test_reference_parity.py) byte-identical.
+    const char* chunk_env = std::getenv("NINFER_FLASH_NEXT_PREFILL_CHUNK");
+    const bool chunked    = chunk_env != nullptr && chunk_env[0] != '\0';
     const std::uint32_t chunk =
-        std::max<std::uint32_t>(1, environment_u32("NINFER_FLASH_NEXT_PREFILL_CHUNK", 1024));
+        chunked ? std::max<std::uint32_t>(1, static_cast<std::uint32_t>(std::stoul(chunk_env)))
+                : tokens;
     // NINFER_FLASH_NEXT_KV_RESIDENT is a device-resident token budget; 0 keeps the device-only
-    // path. It is rounded up to token page groups and clamped to the logical page groups, exactly
-    // as the production resolver does before applying the resident floor.
+    // path. Round it up to token page groups, then reproduce the planner's resident floor so a
+    // split that the production planner would reject cannot silently reach the grouping code.
     const std::uint32_t resident_tokens =
         environment_u32("NINFER_FLASH_NEXT_KV_RESIDENT", 0);
     const std::uint32_t logical_page_groups = capacity / detail::Variant::kv_page_tokens;
-    std::uint32_t device_page_groups        = 0;
+    const std::uint32_t chunk_pages =
+        (chunk + detail::Variant::kv_page_tokens - 1U) / detail::Variant::kv_page_tokens + 1U;
+    const std::uint32_t resident_floor =
+        std::min<std::uint32_t>(ops::kQsaSelectionCapacity, logical_page_groups) + chunk_pages + 2U;
+    std::uint32_t device_page_groups = 0;
     if (resident_tokens != 0) {
-        device_page_groups = static_cast<std::uint32_t>(
+        const std::uint32_t requested = static_cast<std::uint32_t>(
             1ULL + (static_cast<std::uint64_t>(resident_tokens) - 1ULL) /
                        detail::Variant::kv_page_tokens);
-        device_page_groups = std::min(device_page_groups, logical_page_groups);
+        device_page_groups =
+            std::min(logical_page_groups, std::max(requested, resident_floor));
     }
     const std::uint32_t forward_tokens = std::min(chunk, tokens);
     rt::TextState state(device, view, capacity, forward_tokens, /*tp=*/1, /*rank=*/0,
                         /*replay_width=*/1, device_page_groups, /*host_mib=*/0);
+
+    const std::uint32_t effective_device_pages =
+        state.qsa_host_tier_active() ? device_page_groups : logical_page_groups + 1U;
+    const std::uint32_t host_pages = state.qsa_host_tier_active()
+                                         ? logical_page_groups + 1U - device_page_groups
+                                         : 0U;
+    std::cout << "flash-next long prompt: capacity " << capacity << " chunk "
+              << (chunked ? chunk : tokens) << " resident_request "
+              << (resident_tokens == 0 ? 0U : device_page_groups) << " floor_groups "
+              << resident_floor << " device_page_groups " << effective_device_pages << " / "
+              << (logical_page_groups + 1U) << " host_pages " << host_pages
+              << " host_tier " << (state.qsa_host_tier_active() ? "on" : "off")
+              << " host_bytes " << state.qsa_host_bytes() << "\n";
+    // A host run must not silently pass on the device-only path. The explicit switch also catches
+    // a requested split that the resident floor folded back to the logical extent.
+    const bool require_host =
+        environment_u32("NINFER_FLASH_NEXT_REQUIRE_HOST_TIER", 0) != 0;
+    if (require_host || (device_page_groups != 0 && device_page_groups < logical_page_groups)) {
+        require(state.qsa_host_tier_active(),
+                "the long-prompt run requested a KV host tier but the state stayed device-only "
+                "(resident request was folded to the logical extent by the floor clamp)");
+    }
+    require(device_page_groups == 0 || device_page_groups == logical_page_groups ||
+                device_page_groups >= resident_floor,
+            "the long-prompt host tier is below the planner resident floor");
 
     const auto recipe = rt::text_workspace_recipe(forward_tokens, 1);
     DeviceArena activations(rt::text_activation_capacity_bytes(forward_tokens));

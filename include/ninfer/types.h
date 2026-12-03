@@ -182,8 +182,11 @@ struct EngineOptions {
     // below the logical capacity is only supported by the qwen3.8-flash-next package, and requires
     // speculative decoding and prefix caching to be disabled until host-tier paging is activated.
     std::uint32_t kv_resident_tokens   = 0;
-    // Pinned host slab budget for the KV host tier in MiB. `0` (default) sizes it for the full
-    // logical remainder. Only meaningful when `kv_resident_tokens != 0`.
+    // Pinned host slab budget for the KV host tier in MiB. `0` (default) sizes the slab to cover
+    // every logical token page. A non-zero value is validated per QSA layer against the full logical
+    // slab (`value / qsa_layers` must cover all logical pages) and is rejected at construction when
+    // smaller; it is a pinned-host lower bound, not an arbitrarily shrinkable budget. Only
+    // meaningful when `kv_resident_tokens != 0`.
     std::uint32_t kv_host_mib          = 0;
     std::uint32_t max_concurrency      = 1;
     std::uint32_t max_pending_requests = 16;
@@ -754,9 +757,9 @@ struct MemorySummary {
     // report `kv_device_page_groups == kv_capacity_page_groups` and zero host pages.
     std::uint32_t kv_device_page_groups       = 0;
     std::uint32_t kv_host_page_groups         = 0;
-    // Pinned host slab bytes owned by the active-request KV host tier, and its page-out (spill) and
-    // page-in (restore) counters. Every field is zero on the device-only path. The counters reset
-    // with each request's KV state, so a consumer reports them per request rather than as a delta.
+    // Pinned host slab bytes owned by the active-request KV host tier, and its cumulative page-out
+    // (spill) and page-in (restore) counters for the Engine lifetime (not reset per request). All
+    // fields are zero on the device-only path.
     std::size_t kv_host_bytes                 = 0;
     std::uint64_t kv_spill_count              = 0;
     std::uint64_t kv_restore_count            = 0;

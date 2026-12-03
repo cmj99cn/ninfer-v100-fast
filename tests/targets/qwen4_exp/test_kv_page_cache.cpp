@@ -272,6 +272,9 @@ int run(cudaStream_t stream) {
 
     check(cache.spill_count() == 6, "final spill counter");
     check(cache.restore_count() == 3, "final restore counter");
+    check(cache.lifetime_spill_count() == cache.spill_count() &&
+              cache.lifetime_restore_count() == cache.restore_count(),
+          "lifetime page counters diverged from the since-reset counters");
 
     expect_throw<std::invalid_argument>("host_mib below the logical requirement", [stream] {
         QsaPageCache too_small(64, 1, 65, 2, 1, stream);

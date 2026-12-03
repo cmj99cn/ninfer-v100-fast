@@ -231,8 +231,10 @@ allocator、runtime repartition 或 compaction。
 `qwen3.8-flash-next` 的 active request 可以把 Main Text KV 的 device residency 与 logical capacity
 解耦：`EngineOptions.kv_capacity`（serve/CLI 的 `--kv-capacity`）仍决定 admission 的 logical
 page 上限，`EngineOptions.kv_resident_tokens`（`--kv-resident-tokens`）只给出 device 常驻的 token
-预算，`EngineOptions.kv_host_mib`（`--kv-host-mib`）给出 pinned host slab 的 MiB 预算（`0` 表示按
-logical remainder 全额分配）。`kv_host_mib` 需要 `kv_resident_tokens != 0`。
+预算，`EngineOptions.kv_host_mib`（`--kv-host-mib`）给出 pinned host slab 的 MiB 下限/校验：
+`0` 表示按全部 logical pages 分配 slab；非 0 时按 `qsa_layers` 均分到每层，每层必须覆盖该层完整的
+logical page slab（所有 logical pages 的 token K/V 字节），小于该值会在构造期直接报错。它不是可以
+任意缩小的 budget，只是 pinned host 的下限校验。`kv_host_mib` 需要 `kv_resident_tokens != 0`。
 
 Device 常驻 page group 数由 resolver 计算：把 `kv_resident_tokens` 按 `P=64` 向上取整、clamp 到
 logical page group 范围，再抬升到 target 的 resident floor（一次 attention row 的 selection 上界、

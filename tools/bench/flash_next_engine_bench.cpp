@@ -440,6 +440,8 @@ Json run_bench(const Options& options) {
         double total_cpu_microseconds   = 0.0;
         std::uint64_t tier_rounds_sum = 0;
         std::uint64_t tier_swaps_sum  = 0;
+        std::uint64_t kv_spills_sum   = 0;
+        std::uint64_t kv_restores_sum = 0;
         double ttft_sum           = 0.0;
         for (int index = 0; index < options.reps; ++index) {
             const MemorySummary before = engine.memory_summary();
@@ -481,8 +483,8 @@ Json run_bench(const Options& options) {
                  hits + misses == 0 ? 1.0 : static_cast<double>(hits) / static_cast<double>(hits + misses)},
                 {"expert_tier_rounds", after.expert_tier_rounds - before.expert_tier_rounds},
                 {"expert_tier_swaps", after.expert_tier_swaps - before.expert_tier_swaps},
-                {"kv_spills", after.kv_spill_count},
-                {"kv_restores", after.kv_restore_count},
+                {"kv_spills", after.kv_spill_count - before.kv_spill_count},
+                {"kv_restores", after.kv_restore_count - before.kv_restore_count},
                 {"acceptance", acceptance_json(result)},
             });
             decode_seconds_sum += result.timings.decode_seconds;
@@ -497,6 +499,8 @@ Json run_bench(const Options& options) {
                 after.expert_cpu_microseconds - before.expert_cpu_microseconds;
             tier_rounds_sum += after.expert_tier_rounds - before.expert_tier_rounds;
             tier_swaps_sum += after.expert_tier_swaps - before.expert_tier_swaps;
+            kv_spills_sum += after.kv_spill_count - before.kv_spill_count;
+            kv_restores_sum += after.kv_restore_count - before.kv_restore_count;
         }
         const double reps_count = static_cast<double>(options.reps);
         cases.push_back(Json{
@@ -520,7 +524,11 @@ Json run_bench(const Options& options) {
                    ? 1.0
                    : static_cast<double>(hits_sum) / static_cast<double>(hits_sum + misses_sum)},
               {"expert_tier_rounds", tier_rounds_sum},
-              {"expert_tier_swaps", tier_swaps_sum}}},
+              {"expert_tier_swaps", tier_swaps_sum},
+              {"kv_spills", kv_spills_sum},
+              {"kv_restores", kv_restores_sum},
+              {"kv_spills_per_rep", static_cast<double>(kv_spills_sum) / reps_count},
+              {"kv_restores_per_rep", static_cast<double>(kv_restores_sum) / reps_count}}},
         });
     }
 

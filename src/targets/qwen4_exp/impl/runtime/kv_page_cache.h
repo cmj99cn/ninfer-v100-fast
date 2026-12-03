@@ -226,6 +226,14 @@ public:
 
     [[nodiscard]] std::uint64_t spill_count() const noexcept { return spill_count_; }
     [[nodiscard]] std::uint64_t restore_count() const noexcept { return restore_count_; }
+    // Process-lifetime totals. `reset()` clears the since-reset counters above but not these, so a
+    // caller can derive per-request page traffic from two snapshots without relying on reset order.
+    [[nodiscard]] std::uint64_t lifetime_spill_count() const noexcept {
+        return lifetime_spill_count_;
+    }
+    [[nodiscard]] std::uint64_t lifetime_restore_count() const noexcept {
+        return lifetime_restore_count_;
+    }
 
     [[nodiscard]] std::uint64_t host_page_count() const {
         return static_cast<std::uint64_t>(
@@ -374,6 +382,7 @@ private:
         logical_of_slot_[slot]     = -1;
         token_table_host_[logical] = -1;
         ++spill_count_;
+        ++lifetime_spill_count_;
     }
 
     std::uint32_t acquire_slot(cudaStream_t stream) {
@@ -414,6 +423,7 @@ private:
         tier_.mark_device_resident(static_cast<std::int32_t>(slot));
         attach(slot, page);
         ++restore_count_;
+        ++lifetime_restore_count_;
     }
 
     void upload_table(cudaStream_t stream) {
@@ -440,6 +450,8 @@ private:
     std::int32_t pinned_tail_     = -1;
     std::uint64_t spill_count_    = 0;
     std::uint64_t restore_count_  = 0;
+    std::uint64_t lifetime_spill_count_   = 0;
+    std::uint64_t lifetime_restore_count_ = 0;
 };
 
 // One consecutive run of attention rows whose requested logical pages, together with the pinned

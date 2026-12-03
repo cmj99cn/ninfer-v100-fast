@@ -1589,8 +1589,8 @@ MemorySummary ProgramImplCore::memory_summary() const noexcept {
     out.kv_device_page_groups = device_pages;
     out.kv_host_page_groups   = logical_pages - device_pages;
     out.kv_host_bytes         = states_[slot]->qsa_host_bytes();
-    out.kv_spill_count        = states_[slot]->qsa_spill_count();
-    out.kv_restore_count      = states_[slot]->qsa_restore_count();
+    out.kv_spill_count        = states_[slot]->qsa_lifetime_spill_count();
+    out.kv_restore_count      = states_[slot]->qsa_lifetime_restore_count();
     const TextResidentStats* resident = models_[slot]->resident;
     if (resident != nullptr) {
         out.weights = ArenaMemorySummary{static_cast<std::size_t>(resident->weights_capacity_bytes),
