@@ -700,6 +700,10 @@ ServeOptions parse_serve_options(int argc, char** argv) {
         throw std::invalid_argument("--port must be in [1,65535]");
     }
     if (options.max_context == 0) { throw std::invalid_argument("--max-context must be positive"); }
+    if (options.kv_host_mib != 0 && options.kv_resident_tokens == 0) {
+        throw std::invalid_argument(
+            "--kv-host-mib requires --kv-resident-tokens; the KV host tier is not active yet");
+    }
     if (options.kv_capacity.mode == KvCapacityMode::Explicit &&
         options.kv_capacity.explicit_tokens < options.max_context) {
         throw std::invalid_argument("--kv-capacity must be at least --max-context");

@@ -31,6 +31,12 @@ make_sequence_planner_impl(DeviceContext& device, const EngineOptions& options,
         throw std::invalid_argument(
             "qwen4_exp family serves one active request; EngineOptions.max_concurrency must be 1");
     }
+    // A host-tier budget without a resident split has nothing to size and would be silently
+    // ignored; reject it explicitly. The host tier itself is not active yet.
+    if (options.kv_host_mib != 0 && options.kv_resident_tokens == 0) {
+        throw std::invalid_argument(
+            "kv_host_mib requires kv_resident_tokens; the KV host tier is not active yet");
+    }
     // M2 decouples the device-resident KV extent from admitted capacity but does not yet activate
     // host-tier paging, so the paths that would need to restore/evict through the host tier stay
     // rejected until that plumbing lands.

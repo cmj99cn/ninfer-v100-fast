@@ -442,6 +442,9 @@ ninfer_add_test(ninfer_prefix_cache_host_test SOURCES test_prefix_cache_host.cpp
 ninfer_add_test(ninfer_shared_host_tier_test SOURCES test_shared_host_tier.cpp)
 # Host-only: no artifact, no device, no Engine construction. tp2 per-device KV pool sizing (4.1).
 ninfer_add_test(ninfer_kv_capacity_tp2_test SOURCES test_kv_capacity_tp2.cpp)
+# Host-only: pure KV device-extent guard (M2 Task 3 acceptance error).
+ninfer_add_test(ninfer_kv_device_extent_test
+  SOURCES targets/qwen3_8_flash_next/test_kv_device_extent.cpp)
 ninfer_add_test(ninfer_sampling_defaults_test
   SOURCES test_sampling_defaults.cpp
   LIBRARIES ninfer_engine)

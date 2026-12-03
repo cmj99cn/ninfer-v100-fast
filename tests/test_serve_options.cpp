@@ -379,6 +379,17 @@ int main() {
     failures += check(negative_resident_rejected,
                       "negative --kv-resident-tokens was accepted");
 
+    bool host_without_resident_rejected = false;
+    try {
+        (void)parse({"ninfer-serve", "model.ninfer", "--kv-host-mib", "3072"});
+    } catch (const std::invalid_argument& error) {
+        host_without_resident_rejected =
+            std::string(error.what()).find("requires --kv-resident-tokens") !=
+            std::string::npos;
+    }
+    failures += check(host_without_resident_rejected,
+                      "--kv-host-mib without --kv-resident-tokens was silently accepted");
+
     const ServeOptions logged = parse({"ninfer-serve", "model.ninfer", "--request-log-jsonl",
                                        "requests.jsonl", "--api-key", "do-not-log"});
     failures += check(logged.request_log_jsonl == "requests.jsonl",
