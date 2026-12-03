@@ -1,5 +1,6 @@
-// GPU behavior of the QSA host-tier page cache: slot assignment, forced eviction, verbatim
-// page-in, pin protection, unique token-table mapping, counters, and host_mib validation.
+// GPU behavior of the QSA host-tier page cache: cross-slot page-in, repeated spill/restore
+// cycles, pin protection, unique ownership/table mapping, counters, stream binding, and
+// host_mib validation.
 
 #include "targets/qwen4_exp/impl/runtime/kv_page_cache.h"
 
@@ -60,73 +61,82 @@ std::vector<std::uint8_t> make_pattern(std::size_t bytes, std::uint32_t seed) {
     return out;
 }
 
-void write_plane_page(const Tensor& plane, std::uint32_t slot, std::uint32_t seed) {
+void write_plane_page(const Tensor& plane, std::uint32_t slot, std::uint32_t seed,
+                      cudaStream_t stream) {
     const auto leading = static_cast<std::size_t>(plane.ne[0]);
     const auto heads   = static_cast<std::size_t>(plane.ne[2]);
-    const std::size_t run_bytes =
-        leading * static_cast<std::size_t>(ninfer::kPagedKVPageSize) * ninfer::dtype_size(plane.dtype);
+    const std::size_t run_bytes = leading *
+                                  static_cast<std::size_t>(ninfer::kPagedKVPageSize) *
+                                  ninfer::dtype_size(plane.dtype);
     const std::vector<std::uint8_t> bytes = make_pattern(run_bytes * heads, seed);
     for (std::size_t head = 0; head < heads; ++head) {
         const std::size_t run_index = head + heads * static_cast<std::size_t>(slot);
-        check_cuda(cudaMemcpy(static_cast<char*>(plane.data) + run_index * run_bytes,
-                              bytes.data() + head * run_bytes, run_bytes,
-                              cudaMemcpyHostToDevice),
+        check_cuda(cudaMemcpyAsync(static_cast<char*>(plane.data) + run_index * run_bytes,
+                                   bytes.data() + head * run_bytes, run_bytes,
+                                   cudaMemcpyHostToDevice, stream),
                    "plane page write");
     }
+    check_cuda(cudaStreamSynchronize(stream), "plane page write sync");
 }
 
-std::vector<std::uint8_t> read_plane_page(const Tensor& plane, std::uint32_t slot) {
+std::vector<std::uint8_t> read_plane_page(const Tensor& plane, std::uint32_t slot,
+                                          cudaStream_t stream) {
     const auto leading = static_cast<std::size_t>(plane.ne[0]);
     const auto heads   = static_cast<std::size_t>(plane.ne[2]);
-    const std::size_t run_bytes =
-        leading * static_cast<std::size_t>(ninfer::kPagedKVPageSize) * ninfer::dtype_size(plane.dtype);
+    const std::size_t run_bytes = leading *
+                                  static_cast<std::size_t>(ninfer::kPagedKVPageSize) *
+                                  ninfer::dtype_size(plane.dtype);
     std::vector<std::uint8_t> out(run_bytes * heads);
     for (std::size_t head = 0; head < heads; ++head) {
         const std::size_t run_index = head + heads * static_cast<std::size_t>(slot);
-        check_cuda(cudaMemcpy(out.data() + head * run_bytes,
-                              static_cast<const char*>(plane.data) + run_index * run_bytes,
-                              run_bytes, cudaMemcpyDeviceToHost),
+        check_cuda(cudaMemcpyAsync(out.data() + head * run_bytes,
+                                   static_cast<const char*>(plane.data) + run_index * run_bytes,
+                                   run_bytes, cudaMemcpyDeviceToHost, stream),
                    "plane page read");
     }
+    check_cuda(cudaStreamSynchronize(stream), "plane page read sync");
     return out;
 }
 
-void write_page(QsaPageCache& cache, std::uint32_t page, std::uint32_t seed) {
+void write_page(QsaPageCache& cache, std::uint32_t page, std::uint32_t seed,
+                cudaStream_t stream) {
     const auto slot = static_cast<std::uint32_t>(cache.slot_of(page));
-    write_plane_page(cache.k_pages(), slot, seed * 2U + 1U);
-    write_plane_page(cache.v_pages(), slot, seed * 2U + 2U);
+    write_plane_page(cache.k_pages(), slot, seed * 2U + 1U, stream);
+    write_plane_page(cache.v_pages(), slot, seed * 2U + 2U, stream);
 }
 
-std::vector<std::uint8_t> read_page(QsaPageCache& cache, std::uint32_t page) {
+std::vector<std::uint8_t> read_page(QsaPageCache& cache, std::uint32_t page,
+                                    cudaStream_t stream) {
     const auto slot = static_cast<std::uint32_t>(cache.slot_of(page));
-    std::vector<std::uint8_t> out = read_plane_page(cache.k_pages(), slot);
-    const std::vector<std::uint8_t> v = read_plane_page(cache.v_pages(), slot);
+    std::vector<std::uint8_t> out = read_plane_page(cache.k_pages(), slot, stream);
+    const std::vector<std::uint8_t> v = read_plane_page(cache.v_pages(), slot, stream);
     out.insert(out.end(), v.begin(), v.end());
     return out;
 }
 
-std::vector<std::int32_t> read_table(QsaPageCache& cache) {
+std::vector<std::int32_t> read_table(QsaPageCache& cache, cudaStream_t stream) {
     const Tensor table = cache.token_page_table();
     std::vector<std::int32_t> out(static_cast<std::size_t>(table.ne[0]) *
                                   static_cast<std::size_t>(table.ne[1]));
-    check_cuda(cudaMemcpy(out.data(), table.data, out.size() * sizeof(std::int32_t),
-                          cudaMemcpyDeviceToHost),
+    check_cuda(cudaMemcpyAsync(out.data(), table.data, out.size() * sizeof(std::int32_t),
+                               cudaMemcpyDeviceToHost, stream),
                "token page table read");
+    check_cuda(cudaStreamSynchronize(stream), "token page table read sync");
     return out;
 }
 
-void ensure_write(QsaPageCache& cache, std::uint32_t page) {
+void ensure_write(QsaPageCache& cache, std::uint32_t page, cudaStream_t stream) {
     const std::uint32_t pages[] = {page};
-    cache.ensure_write_pages(pages, nullptr);
+    cache.ensure_write_pages(pages, stream);
 }
 
-void ensure_attention(QsaPageCache& cache, std::uint32_t page) {
+void ensure_attention(QsaPageCache& cache, std::uint32_t page, cudaStream_t stream) {
     const std::uint32_t pages[] = {page};
-    cache.ensure_attention_pages(pages, nullptr);
+    cache.ensure_attention_pages(pages, stream);
 }
 
-void check_unique_mapping(QsaPageCache& cache, const char* label) {
-    const std::vector<std::int32_t> table = read_table(cache);
+void check_unique_mapping(QsaPageCache& cache, const char* label, cudaStream_t stream) {
+    const std::vector<std::int32_t> table = read_table(cache, stream);
     const std::size_t logical = cache.logical_pages();
     check(table.size() == logical, label);
     std::vector<bool> used(cache.device_pages(), false);
@@ -145,76 +155,126 @@ void check_unique_mapping(QsaPageCache& cache, const char* label) {
     }
 }
 
-int run() {
-    QsaPageCache cache(8, 2, 8, 3, 0, nullptr);
+int run(cudaStream_t stream) {
+    QsaPageCache cache(8, 2, 8, 3, 0, stream);
+
+    expect_throw<std::invalid_argument>("state out of range",
+                                       [&] { (void)cache.state(8); });
+    expect_throw<std::invalid_argument>("slot_of out of range",
+                                       [&] { (void)cache.slot_of(8); });
+    expect_throw<std::invalid_argument>("pin out of range", [&] { cache.pin(8); });
+    expect_throw<std::logic_error>("unpin of a non-pinned page",
+                                   [&] { cache.unpin(7); });
+    expect_throw<std::logic_error>("operation on a foreign stream", [&] {
+        const std::uint32_t pages[] = {5};
+        cache.ensure_write_pages(pages, nullptr);
+    });
+    expect_throw<std::invalid_argument>("device_pages == 0", [&] {
+        QsaPageCache zero(8, 2, 4, 0, 0, stream);
+    });
 
     check(cache.logical_pages() == 8, "logical page count");
     check(cache.device_pages() == 3, "device page count");
 
     for (std::uint32_t page : {0U, 1U, 2U}) {
-        ensure_write(cache, page);
+        ensure_write(cache, page, stream);
         check(cache.state(page) == KvPageState::Device, "fresh page is device-resident");
         check(cache.slot_of(page) >= 0, "fresh page has a slot");
-        write_page(cache, page, page + 1U);
+        write_page(cache, page, page + 1U, stream);
     }
+    cache.validate_invariants();
     check(cache.device_page_count() == 3, "three device pages");
     check(cache.host_page_count() == 0, "no host pages yet");
-    check_unique_mapping(cache, "initial token-table mapping");
+    check_unique_mapping(cache, "initial token-table mapping", stream);
 
     check(cache.state(7) == KvPageState::Unwritten, "unwritten page state");
     check(cache.slot_of(7) == -1, "unwritten page has no slot");
 
-    const std::vector<std::uint8_t> saved0 = read_page(cache, 0);
-    const std::vector<std::uint8_t> saved2 = read_page(cache, 2);
+    const auto original_slot2 = static_cast<std::uint32_t>(cache.slot_of(2));
+    const std::vector<std::uint8_t> saved0 = read_page(cache, 0, stream);
+    const std::vector<std::uint8_t> saved1 = read_page(cache, 1, stream);
+    const std::vector<std::uint8_t> saved2 = read_page(cache, 2, stream);
 
     cache.pin(0);
     cache.pin(1);
     check(cache.pinned(0) && cache.pinned(1), "pinned state");
 
-    ensure_write(cache, 3);
-    write_page(cache, 3, 4U);
+    ensure_write(cache, 3, stream);
+    write_page(cache, 3, 4U, stream);
+    const std::vector<std::uint8_t> saved3 = read_page(cache, 3, stream);
     check(cache.state(2) == KvPageState::Host, "unpinned LRU page spilled to host");
     check(cache.slot_of(2) == -1, "host page frees its slot");
     check(cache.state(3) == KvPageState::Device, "new page is device-resident");
+    check(static_cast<std::uint32_t>(cache.slot_of(3)) == original_slot2,
+          "reused slot is the victim's slot");
     check(cache.state(0) == KvPageState::Device, "pinned page survived eviction");
     check(cache.state(1) == KvPageState::Device, "second pinned page survived eviction");
     check(cache.host_page_count() == 1, "one host page after eviction");
-    check(cache.spill_count() >= 1, "spill counter advanced");
-    check_unique_mapping(cache, "mapping after eviction");
+    check(cache.spill_count() == 1, "spill counter after eviction");
+    cache.validate_invariants();
+    check_unique_mapping(cache, "mapping after eviction", stream);
 
-    ensure_attention(cache, 2);
+    // Occupy the original slot with a pinned page, then free a *different* slot and restore the
+    // host page. The page-in must land in the freed other slot, not its original one.
+    cache.pin(3);
+    cache.unpin(0);
+    check(cache.state(0) == KvPageState::Device, "page 0 is still device-resident after unpin");
+    ensure_attention(cache, 2, stream);
+    const auto restored_slot2 = static_cast<std::uint32_t>(cache.slot_of(2));
     check(cache.state(2) == KvPageState::Device, "host page restored");
-    check(cache.restore_count() >= 1, "restore counter advanced");
-    check(cache.state(3) == KvPageState::Host, "page-in evicted the unpinned page");
-    check(cache.host_page_count() == 1, "host page count after restore");
-    check(read_page(cache, 2) == saved2, "restored page is byte-identical");
-    check(read_page(cache, 0) == saved0, "pinned page bytes are untouched");
-    check_unique_mapping(cache, "mapping after restore");
+    check(restored_slot2 != original_slot2, "page-in reused a slot other than the original");
+    check(cache.state(0) == KvPageState::Host, "page-in evicted the other unpinned page");
+    check(read_page(cache, 2, stream) == saved2, "cross-slot page-in is byte-identical");
+    check(read_page(cache, 1, stream) == saved1, "pinned page 1 is untouched");
+    check(read_page(cache, 3, stream) == saved3, "pinned page 3 keeps the original slot");
+    check(cache.restore_count() == 1, "restore counter after cross-slot page-in");
+    cache.validate_invariants();
+    check_unique_mapping(cache, "mapping after cross-slot page-in", stream);
 
     cache.pin(2);
-    expect_throw<std::runtime_error>("write with every slot pinned", [&] { ensure_write(cache, 4); });
+    expect_throw<std::runtime_error>("write with every slot pinned", [&] {
+        ensure_write(cache, 4, stream);
+    });
     check(cache.state(4) == KvPageState::Unwritten, "failed write leaves the page unwritten");
     check(cache.device_page_count() == 3, "failed write does not overcommit");
+    check(cache.spill_count() == 2, "failed write does not spill");
+    cache.validate_invariants();
 
-    cache.unpin(0);
     cache.unpin(1);
     cache.unpin(2);
-    const std::uint64_t spills_before = cache.spill_count();
-    cache.spill_unpinned(nullptr);
+    cache.unpin(3);
+    cache.spill_unpinned(stream);
     check(cache.device_page_count() == 0, "spill_unpinned drains device pages");
     check(cache.host_page_count() == 4, "spill_unpinned populated the host slab");
-    check(cache.spill_count() == spills_before + 3, "spill_unpinned spill counter");
-    check_unique_mapping(cache, "mapping after spill_unpinned");
+    check(cache.spill_count() == 5, "spill_unpinned spill counter");
+    cache.validate_invariants();
+    check_unique_mapping(cache, "mapping after spill_unpinned", stream);
 
-    ensure_attention(cache, 0);
-    check(cache.state(0) == KvPageState::Device, "spill_unpinned page restores");
-    check(read_page(cache, 0) == saved0, "spill_unpinned page is byte-identical");
+    // Full spill -> restore -> spill -> restore cycle on one logical page.
+    ensure_attention(cache, 0, stream);
+    check(cache.state(0) == KvPageState::Device, "first cycle restore");
+    check(read_page(cache, 0, stream) == saved0, "first cycle bytes");
+    check(cache.restore_count() == 2, "first cycle restore counter");
+    cache.spill_unpinned(stream);
+    check(cache.state(0) == KvPageState::Host, "second cycle spill");
+    check(cache.device_page_count() == 0, "second cycle drains device");
+    check(cache.spill_count() == 6, "second cycle spill counter");
+    ensure_attention(cache, 0, stream);
+    check(cache.state(0) == KvPageState::Device, "second cycle restore");
+    check(read_page(cache, 0, stream) == saved0, "second cycle bytes");
+    check(cache.restore_count() == 3, "second cycle restore counter");
+    cache.validate_invariants();
+    check_unique_mapping(cache, "mapping after repeated cycles", stream);
 
-    expect_throw<std::logic_error>("attention on an unwritten page",
-                                   [&] { ensure_attention(cache, 7); });
+    expect_throw<std::logic_error>("attention on an unwritten page", [&] {
+        ensure_attention(cache, 7, stream);
+    });
 
-    expect_throw<std::invalid_argument>("host_mib below the logical requirement", [] {
-        QsaPageCache too_small(64, 1, 65, 2, 1, nullptr);
+    check(cache.spill_count() == 6, "final spill counter");
+    check(cache.restore_count() == 3, "final restore counter");
+
+    expect_throw<std::invalid_argument>("host_mib below the logical requirement", [stream] {
+        QsaPageCache too_small(64, 1, 65, 2, 1, stream);
     });
 
     return failures;
@@ -238,13 +298,22 @@ int main() {
     ninfer::DeviceContext context(0);
     (void)context;
 
-    int result = 0;
-    try {
-        result = run();
-    } catch (const std::exception& error) {
-        std::cerr << "unexpected exception: " << error.what() << '\n';
+    cudaStream_t stream = nullptr;
+    if (cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) != cudaSuccess) {
+        std::cerr << "cudaStreamCreateWithFlags failed\n";
         return 1;
     }
+
+    int result = 0;
+    try {
+        result = run(stream);
+    } catch (const std::exception& error) {
+        std::cerr << "unexpected exception: " << error.what() << '\n';
+        result = 1;
+    }
+
+    (void)cudaStreamSynchronize(stream);
+    (void)cudaStreamDestroy(stream);
 
     if (result == 0) {
         std::cout << "All QSA page cache tests passed.\n";

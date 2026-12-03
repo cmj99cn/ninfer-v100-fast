@@ -25,11 +25,16 @@ enum class KvPageState : std::uint8_t { Unwritten, Device, Host };
 // slots, a pinned host slab addressed by logical page, and an I32 logical->slot token table.
 // Every byte movement goes through PagedKVPool's verbatim plane copy (no decode/scale/repack).
 //
-// The host tier binds a spilled physical page to the host slot it was spilled into. A slot is
-// therefore reused only after the cache detaches the spill bookkeeping; the cache keeps the
-// spill bytes in the pinned slab and performs the page-in itself with the same pool copy path.
-// All transfers and table uploads run on the caller's single stream, so a slot or host slot may
-// be reused immediately after a spill/restore is enqueued.
+// PagedKVHostTier is used only as the pinned host slab plus the verbatim D2H mover. The cache
+// is the ownership authority: a host slot is exactly its logical page (so it is unique by
+// construction), and a logical page owns at most one device slot. Because the tier binds a
+// spilled physical page to a fixed host slot, the cache releases that binding right after each
+// spill and performs the page-in itself through `PagedKVPool::copy_page_h2d` into the chosen
+// slot. `validate_invariants()` checks both ownership directions and the token table.
+//
+// One stream is fixed at construction; every ensure/spill call must name that same stream. All
+// transfers and table uploads are therefore ordered, so a slot or host slot may be reused
+// immediately after a spill/restore is enqueued.
 class QsaPageCache {
 public:
     QsaPageCache(std::int32_t head_dim, std::int32_t kv_heads, std::uint32_t logical_pages,
@@ -46,8 +51,10 @@ public:
           slot_last_used_(static_cast<std::size_t>(device_pages), 0),
           pin_count_(static_cast<std::size_t>(logical_pages), 0),
           logical_pages_(logical_pages),
-          device_pages_(device_pages) {
+          device_pages_(device_pages),
+          stream_(stream) {
         upload_table(stream);
+        validate_invariants();
     }
 
     QsaPageCache(const QsaPageCache&)            = delete;
@@ -85,6 +92,7 @@ public:
     }
 
     void ensure_write_pages(std::span<const std::uint32_t> pages, cudaStream_t stream) {
+        require_stream(stream);
         for (const std::uint32_t page : pages) {
             require_logical(page);
             switch (state_[page]) {
@@ -107,9 +115,11 @@ public:
             }
         }
         upload_table(stream);
+        validate_invariants();
     }
 
     void ensure_attention_pages(std::span<const std::uint32_t> pages, cudaStream_t stream) {
+        require_stream(stream);
         for (const std::uint32_t page : pages) {
             require_logical(page);
             switch (state_[page]) {
@@ -129,9 +139,11 @@ public:
             }
         }
         upload_table(stream);
+        validate_invariants();
     }
 
     void spill_unpinned(cudaStream_t stream) {
+        require_stream(stream);
         bool changed = false;
         for (std::uint32_t slot = 0; slot < device_pages_; ++slot) {
             const std::int32_t page = logical_of_slot_[slot];
@@ -142,6 +154,7 @@ public:
             changed = true;
         }
         if (changed) { upload_table(stream); }
+        validate_invariants();
     }
 
     [[nodiscard]] KvPageState state(std::uint32_t logical_page) const {
@@ -165,6 +178,48 @@ public:
     [[nodiscard]] std::uint64_t device_page_count() const {
         return static_cast<std::uint64_t>(
             std::count(state_.begin(), state_.end(), KvPageState::Device));
+    }
+
+    // Throws std::logic_error if the logical page, device slot, and token table disagree.
+    // Every Device page owns exactly one slot, every slot owns exactly one Device page, and a
+    // Host or Unwritten page owns no slot. Called after every state transition.
+    void validate_invariants() const {
+        for (std::uint32_t page = 0; page < logical_pages_; ++page) {
+            const KvPageState page_state = state_[page];
+            if (page_state == KvPageState::Device) {
+                const std::int32_t slot = slot_of_[page];
+                if (slot < 0 || static_cast<std::uint32_t>(slot) >= device_pages_) {
+                    throw std::logic_error("QSA page cache device page has no slot");
+                }
+                if (logical_of_slot_[static_cast<std::size_t>(slot)] !=
+                    static_cast<std::int32_t>(page)) {
+                    throw std::logic_error("QSA page cache slot does not point back to its page");
+                }
+                if (token_table_host_[page] != slot) {
+                    throw std::logic_error("QSA page cache token table disagrees with the slot");
+                }
+            } else {
+                if (slot_of_[page] != -1) {
+                    throw std::logic_error("QSA page cache non-device page owns a slot");
+                }
+                if (token_table_host_[page] != -1) {
+                    throw std::logic_error("QSA page cache non-device page has a table slot");
+                }
+            }
+        }
+        for (std::uint32_t slot = 0; slot < device_pages_; ++slot) {
+            const std::int32_t page = logical_of_slot_[slot];
+            if (page < 0) { continue; }
+            if (static_cast<std::uint32_t>(page) >= logical_pages_) {
+                throw std::logic_error("QSA page cache slot points outside the logical pages");
+            }
+            if (state_[static_cast<std::size_t>(page)] != KvPageState::Device) {
+                throw std::logic_error("QSA page cache slot points to a non-device page");
+            }
+            if (slot_of_[static_cast<std::size_t>(page)] != static_cast<std::int32_t>(slot)) {
+                throw std::logic_error("QSA page cache page does not point back to its slot");
+            }
+        }
     }
 
 private:
@@ -225,9 +280,21 @@ private:
         }
     }
 
+    void require_stream(cudaStream_t stream) const {
+        if (stream != stream_) {
+            throw std::logic_error("QSA page cache operation used a different stream");
+        }
+    }
+
     void touch(std::uint32_t slot) { slot_last_used_[slot] = ++clock_; }
 
     void attach(std::uint32_t slot, std::uint32_t page) {
+        if (state_[page] == KvPageState::Device) {
+            throw std::logic_error("QSA page cache attached an already device-resident page");
+        }
+        if (logical_of_slot_[slot] >= 0) {
+            throw std::logic_error("QSA page cache attached an occupied device slot");
+        }
         state_[page]            = KvPageState::Device;
         slot_of_[page]          = static_cast<std::int32_t>(slot);
         logical_of_slot_[slot]  = static_cast<std::int32_t>(page);
@@ -239,6 +306,10 @@ private:
         const std::int32_t page = logical_of_slot_[slot];
         if (page < 0) { return; }
         const auto logical = static_cast<std::uint32_t>(page);
+        if (state_[logical] != KvPageState::Device ||
+            slot_of_[logical] != static_cast<std::int32_t>(slot)) {
+            throw std::logic_error("QSA page cache spilled a page that is not device-resident");
+        }
         (void)tier_.spill_page_to_host(static_cast<std::int32_t>(slot), logical, stream);
         tier_.mark_device_resident(static_cast<std::int32_t>(slot));
         state_[logical]            = KvPageState::Host;
@@ -275,6 +346,9 @@ private:
     }
 
     void restore_into(std::uint32_t slot, std::uint32_t page, cudaStream_t stream) {
+        if (state_[page] != KvPageState::Host) {
+            throw std::logic_error("QSA page cache restored a non-host page");
+        }
         if (!pool_.copy_page_h2d(tier_.host_page_data(page), static_cast<std::int32_t>(slot),
                                  stream)) {
             (void)cudaGetLastError();
@@ -305,6 +379,7 @@ private:
     std::uint64_t clock_          = 0;
     std::uint32_t logical_pages_  = 0;
     std::uint32_t device_pages_   = 0;
+    cudaStream_t stream_          = nullptr;
     std::uint64_t spill_count_    = 0;
     std::uint64_t restore_count_  = 0;
 };
