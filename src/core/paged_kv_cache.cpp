@@ -25,6 +25,20 @@ std::uint32_t pages_for_tokens(std::uint32_t tokens) noexcept {
     return 1U + (tokens - 1U) / static_cast<std::uint32_t>(kPagedKVPageSize);
 }
 
+std::size_t checked_host_tier_bytes(const PagedKVPool& pool, std::uint32_t pages) {
+    if (pages == 0) {
+        throw std::invalid_argument("Paged KV host tier capacity must be positive");
+    }
+    const std::size_t page_bytes = pool.per_page_bytes();
+    if (page_bytes == 0) {
+        throw std::invalid_argument("Paged KV host tier page size must be positive");
+    }
+    if (page_bytes > std::numeric_limits<std::size_t>::max() / pages) {
+        throw std::length_error("Paged KV host tier byte size overflows");
+    }
+    return page_bytes * pages;
+}
+
 void validate_distinct_pools(std::span<const PagedKVReservation> reservations) {
     for (std::size_t i = 0; i < reservations.size(); ++i) {
         if (reservations[i].pool == nullptr || reservations[i].page_entitlement == 0) {
@@ -220,6 +234,65 @@ bool PagedKVPool::copy_page_h2d(const void* host_src, std::int32_t page_id,
     }
     return true;
 }
+
+PagedKVHostTier::PagedKVHostTier(const PagedKVPool& pool, std::uint32_t host_page_capacity)
+    : pool_(&pool),
+      buffer_(checked_host_tier_bytes(pool, host_page_capacity)),
+      page_bytes_(pool.per_page_bytes()),
+      page_capacity_(host_page_capacity),
+      residency_(pool.page_group_count(), PagedKVResidency::Device) {}
+
+std::uint32_t PagedKVHostTier::page_capacity() const noexcept { return page_capacity_; }
+
+std::size_t PagedKVHostTier::page_bytes() const noexcept { return page_bytes_; }
+
+std::size_t PagedKVHostTier::host_bytes() const noexcept { return buffer_.size(); }
+
+const void* PagedKVHostTier::host_page_data(std::uint32_t host_page) const noexcept {
+    return static_cast<const char*>(buffer_.data()) + page_bytes_ * host_page;
+}
+
+void* PagedKVHostTier::host_page_data(std::uint32_t host_page) noexcept {
+    return static_cast<char*>(buffer_.data()) + page_bytes_ * host_page;
+}
+
+void PagedKVHostTier::require_in_range(std::int32_t page_id, std::uint32_t host_page) const {
+    if (page_id < 0 || static_cast<std::uint32_t>(page_id) >= pool_->page_group_count()) {
+        throw std::out_of_range("Paged KV host tier physical page is out of range");
+    }
+    if (host_page >= page_capacity_) {
+        throw std::out_of_range("Paged KV host tier host page is out of range");
+    }
+}
+
+bool PagedKVHostTier::spill_page_to_host(std::int32_t page_id, std::uint32_t host_page,
+                                         cudaStream_t stream) {
+    require_in_range(page_id, host_page);
+    if (!pool_->copy_page_d2h(host_page_data(host_page), page_id, stream)) { return false; }
+    residency_[static_cast<std::size_t>(page_id)] = PagedKVResidency::Host;
+    ++spill_count_;
+    return true;
+}
+
+bool PagedKVHostTier::restore_page_from_host(std::int32_t page_id, std::uint32_t host_page,
+                                             cudaStream_t stream) {
+    require_in_range(page_id, host_page);
+    if (!pool_->copy_page_h2d(host_page_data(host_page), page_id, stream)) { return false; }
+    residency_[static_cast<std::size_t>(page_id)] = PagedKVResidency::Device;
+    ++restore_count_;
+    return true;
+}
+
+PagedKVResidency PagedKVHostTier::residency(std::int32_t page_id) const {
+    if (page_id < 0 || static_cast<std::uint32_t>(page_id) >= pool_->page_group_count()) {
+        throw std::out_of_range("Paged KV host tier physical page is out of range");
+    }
+    return residency_[static_cast<std::size_t>(page_id)];
+}
+
+std::uint64_t PagedKVHostTier::spill_count() const noexcept { return spill_count_; }
+
+std::uint64_t PagedKVHostTier::restore_count() const noexcept { return restore_count_; }
 
 std::uint32_t PagedKVPool::entitled_pages() const noexcept { return entitled_pages_; }
 

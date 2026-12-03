@@ -452,6 +452,9 @@ target_include_directories(ninfer_sampling_defaults_test PRIVATE
 ninfer_add_test(ninfer_kv_cache_test
   SOURCES test_kv_cache.cpp
   LIBRARIES ninfer_core)
+ninfer_add_test(ninfer_paged_kv_host_tier_test
+  SOURCES test_paged_kv_host_tier.cpp
+  LIBRARIES ninfer_core)
 ninfer_add_test(ninfer_state_store_test
   SOURCES test_state_store.cpp
   LIBRARIES ninfer_core)
@@ -465,6 +468,7 @@ set_tests_properties(
   ninfer_arena_test
   ninfer_request_memory_test
   ninfer_kv_cache_test
+  ninfer_paged_kv_host_tier_test
   ninfer_state_store_test
   PROPERTIES SKIP_RETURN_CODE 77)
 # Family frontend and one opt-in real-artifact prefix/MTP integration test.

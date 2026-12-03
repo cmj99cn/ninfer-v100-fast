@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/arena.h"
 #include "core/layout.h"
 #include "core/tensor.h"
 
@@ -171,6 +172,64 @@ private:
     std::uint32_t entitled_pages_ = 0;
     std::uint32_t mapped_pages_   = 0;
     std::uint32_t cached_pages_   = 0;
+};
+
+enum class PagedKVResidency : std::uint8_t {
+    Device,
+    Host,
+};
+
+/**
+ * Pinned host backing for a bounded KV page tier.
+ *
+ * It owns `page_capacity * per_page_bytes` pinned bytes and treats them as fixed `per_page_bytes`
+ * slots. `spill_page_to_host` moves one physical page's bytes on every storage plane out of the
+ * device pool into a slot; `restore_page_from_host` moves them back. Both are verbatim
+ * `cudaMemcpyAsync` transfers using the same plane-major host layout as PagedKVPool::copy_page_d2h;
+ * neither decodes, scales, repacks, or recomputes any KV byte.
+ *
+ * Residency is scheduling metadata only: it is updated when the copy is enqueued, so a caller that
+ * relies on a page having reached the host must order the copy stream with a wait first.
+ */
+class PagedKVHostTier {
+public:
+    explicit PagedKVHostTier(const PagedKVPool& pool, std::uint32_t host_page_capacity);
+
+    PagedKVHostTier(const PagedKVHostTier&)            = delete;
+    PagedKVHostTier& operator=(const PagedKVHostTier&) = delete;
+    PagedKVHostTier(PagedKVHostTier&&)                 = delete;
+    PagedKVHostTier& operator=(PagedKVHostTier&&)      = delete;
+
+    [[nodiscard]] std::uint32_t page_capacity() const noexcept;
+    [[nodiscard]] std::size_t page_bytes() const noexcept;
+    [[nodiscard]] std::size_t host_bytes() const noexcept;
+
+    // Slot address. The caller must pass a `host_page` below page_capacity().
+    [[nodiscard]] const void* host_page_data(std::uint32_t host_page) const noexcept;
+    [[nodiscard]] void* host_page_data(std::uint32_t host_page) noexcept;
+
+    // Verbatim D2H / H2D of one physical page across every storage plane. Returns false only when
+    // a copy could not be enqueued (the failed CUDA error is cleared, mirroring copy_page_d2h/h2d);
+    // an out-of-range page throws.
+    [[nodiscard]] bool spill_page_to_host(std::int32_t page_id, std::uint32_t host_page,
+                                          cudaStream_t stream);
+    [[nodiscard]] bool restore_page_from_host(std::int32_t page_id, std::uint32_t host_page,
+                                              cudaStream_t stream);
+
+    [[nodiscard]] PagedKVResidency residency(std::int32_t page_id) const;
+    [[nodiscard]] std::uint64_t spill_count() const noexcept;
+    [[nodiscard]] std::uint64_t restore_count() const noexcept;
+
+private:
+    void require_in_range(std::int32_t page_id, std::uint32_t host_page) const;
+
+    const PagedKVPool* pool_ = nullptr;
+    PinnedHostBuffer buffer_;
+    std::size_t page_bytes_      = 0;
+    std::uint32_t page_capacity_ = 0;
+    std::vector<PagedKVResidency> residency_;
+    std::uint64_t spill_count_   = 0;
+    std::uint64_t restore_count_ = 0;
 };
 
 class PagedKVAllocation {
