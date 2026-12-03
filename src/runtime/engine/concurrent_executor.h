@@ -54,6 +54,7 @@ public:
           max_outstanding_(static_cast<std::size_t>(options.max_concurrency) +
                            options.max_pending_requests),
           pending_timeout_(std::chrono::milliseconds(options.pending_timeout_ms)),
+          speculative_backend_(options.speculative.backend),
           admission_capacity_(instance.program->admission_capacity()) {
         if (max_concurrency_ == 0 || max_concurrency_ > kMaximumConcurrency ||
             options.max_pending_requests == 0 || pending_timeout_.count() <= 0) {
@@ -144,6 +145,12 @@ public:
             throw RequestError(RequestErrorKind::QueueTimeout,
                                "inference request expired before submission");
         }
+        if (options.execution.thinking.budget &&
+            speculative_backend_ != SpeculativeBackend::None) {
+            throw std::invalid_argument(
+                "thinking budget control requires speculative decoding to be disabled "
+                "(--spec none)");
+        }
 
         std::uint64_t request_id = 0;
         {
@@ -161,10 +168,26 @@ public:
 
         std::shared_ptr<Request> request;
         try {
-            auto output = instance_.loaded->frontend.make_output_session(prompt, options.stop,
-                                                                         options.output,
-                                                                         options.tool_choice,
-                                                                         options.constraint);
+            auto output = [&]() -> OutputSession {
+                if constexpr (requires {
+                                  instance_.loaded->frontend.make_output_session(
+                                      prompt, options.stop, options.output, options.tool_choice,
+                                      options.constraint, options.execution.thinking);
+                              }) {
+                    return instance_.loaded->frontend.make_output_session(
+                        prompt, options.stop, options.output, options.tool_choice,
+                        options.constraint, options.execution.thinking);
+                } else {
+                    return instance_.loaded->frontend.make_output_session(
+                        prompt, options.stop, options.output, options.tool_choice,
+                        options.constraint);
+                }
+            }();
+            if constexpr (requires(OutputSession& session, std::uint32_t capacity) {
+                              session.validate_generation_capacity(capacity);
+                          }) {
+                output.validate_generation_capacity(options.execution.requested_output_tokens);
+            }
             request = std::make_shared<Request>(request_id, std::move(prompt), std::move(output),
                                                 prompt_summary, prepare_seconds, std::move(options),
                                                 pending_deadline, submitted);
@@ -409,6 +432,7 @@ private:
         std::optional<std::uint32_t> lane;
         std::atomic<bool> cancelled{false};
         bool decode_ready = false;
+        bool control_ready = false;
 
         std::optional<BasePlan> base_plan;
         std::array<std::optional<Plan>, kMaximumConcurrency> lane_plans{};
@@ -441,6 +465,19 @@ private:
 
         [[nodiscard]] std::span<const RoundBudget> budget_span() const noexcept {
             return {budgets.data(), size};
+        }
+    };
+
+    struct ControlMembership {
+        std::array<std::uint32_t, kMaximumConcurrency> lanes{};
+        std::vector<TokenId> tokens;
+        std::uint32_t row_stride = 0;
+        std::size_t size         = 0;
+
+        [[nodiscard]] bool empty() const noexcept { return size == 0; }
+
+        [[nodiscard]] std::span<const std::uint32_t> lane_span() const noexcept {
+            return {lanes.data(), size};
         }
     };
 
@@ -626,6 +663,9 @@ private:
             result.timings.prepare_seconds = request->prepare_seconds;
             result.speculative = instance_.program->speculative_stats_lane(*request->lane);
         }
+        if constexpr (requires(const OutputSession& session) { session.thinking_stats(); }) {
+            result.thinking = request->output.thinking_stats();
+        }
         if (request->first_token) {
             result.timings.first_token_seconds =
                 request->prepare_seconds +
@@ -693,6 +733,9 @@ private:
             fail_request_scope(request, lane, std::current_exception());
             return true;
         }
+        request->control_ready =
+            !decision.finished() &&
+            decision.continuation == runtime::ContinuationAction::ApplyTargetControl;
         if (decision.finished()) {
             complete_success(request, decision.finish_reason);
             return true;
@@ -811,13 +854,43 @@ private:
         RoundMembership membership;
         for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
             const auto& request = slots_[lane];
-            if (request == nullptr || !request->decode_ready) { continue; }
+            if (request == nullptr || !request->decode_ready || request->control_ready) { continue; }
             if (!request->budget) {
                 throw std::logic_error("decode-ready request has no generation budget");
             }
             membership.lanes[membership.size]   = lane;
             membership.budgets[membership.size] = request->budget->round_budget();
             ++membership.size;
+        }
+        return membership;
+    }
+
+    [[nodiscard]] ControlMembership build_control_membership() const {
+        ControlMembership membership;
+        if constexpr (requires(const OutputSession& session) {
+                          session.pending_control_tokens();
+                      }) {
+            for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
+                const auto& request = slots_[lane];
+                if (request == nullptr || !request->control_ready) { continue; }
+                if (!request->budget) {
+                    throw std::logic_error("control-ready request has no generation budget");
+                }
+                const std::span<const TokenId> control = request->output.pending_control_tokens();
+                if (control.empty() || control.size() > request->budget->remaining()) {
+                    throw std::logic_error("control-ready request has no admissible control span");
+                }
+                if (membership.row_stride == 0) {
+                    membership.row_stride = static_cast<std::uint32_t>(control.size());
+                    membership.tokens.reserve(
+                        static_cast<std::size_t>(membership.row_stride) * max_concurrency_);
+                } else if (control.size() != membership.row_stride) {
+                    throw std::logic_error("compact control membership has ragged control spans");
+                }
+                membership.lanes[membership.size] = lane;
+                membership.tokens.insert(membership.tokens.end(), control.begin(), control.end());
+                ++membership.size;
+            }
         }
         return membership;
     }
@@ -1249,6 +1322,7 @@ private:
 
         std::array<std::uint32_t, kMaximumConcurrency> accepted{};
         std::array<std::uint8_t, kMaximumConcurrency> terminal{};
+        std::array<std::uint8_t, kMaximumConcurrency> control_after{};
         std::array<FinishReason, kMaximumConcurrency> finish_reasons{};
         // A row whose own output session failed. The batch still has to be resolved for every
         // lane -- the Program's pending state is per-round, not per-row -- so such a row is
@@ -1270,6 +1344,7 @@ private:
                 accepted[row]       = 0;
                 terminal[row]       = 1;
                 finish_reasons[row] = FinishReason::Cancelled;
+                control_after[row]  = 0;
                 continue;
             }
             try {
@@ -1284,6 +1359,12 @@ private:
                 accepted[row]       = decision.accepted_tokens;
                 terminal[row]       = decision.finished() ? 1 : 0;
                 finish_reasons[row] = decision.finish_reason;
+                control_after[row]  =
+                    !decision.finished() &&
+                            decision.continuation ==
+                                runtime::ContinuationAction::ApplyTargetControl
+                        ? 1U
+                        : 0U;
                 if constexpr (requires(OutputSession& output) { output.output_error(); }) {
                     if (auto output_error = request->output.output_error(); output_error.has_value()) {
                         throw ninfer::OutputError(*output_error);
@@ -1297,6 +1378,7 @@ private:
                 row_errors[row]     = std::current_exception();
                 accepted[row]       = 0;
                 finish_reasons[row] = FinishReason::None;
+                control_after[row]  = 0;
                 cancelled[row]      = 1;
                 if constexpr (requires(OutputSession& output) { output.discard_preview(); }) {
                     request->output.discard_preview();
@@ -1362,6 +1444,8 @@ private:
                     request->first_token = Clock::now();
                 }
                 append_output(request, std::move(published));
+                request->control_ready =
+                    !cancelled[row] && control_after[row] != 0 && !terminal[row];
                 if (terminal[row]) {
                     complete_success(request, finish_reasons[row]);
                     remove_completed_slot(lane);
@@ -1399,6 +1483,123 @@ private:
             }
         }
         return mask;
+    }
+
+    void run_control_batch(const ControlMembership& membership) {
+        if constexpr (!requires(Program& program, std::span<const std::uint32_t> lanes,
+                                std::span<const TokenId> tokens, std::uint32_t stride) {
+                          program.forced_control_batch(lanes, tokens, stride);
+                      } ||
+                      !requires(OutputSession& session, std::span<const TokenId> tokens,
+                                std::uint32_t remaining) {
+                          session.preview_control(tokens, remaining);
+                      }) {
+            throw std::logic_error("this target cannot apply forced thinking control");
+        } else {
+            if (membership.empty() || membership.row_stride == 0 ||
+                membership.tokens.size() !=
+                    static_cast<std::size_t>(membership.row_stride) * membership.size) {
+                throw std::logic_error("thinking control membership is invalid");
+            }
+            const std::span<const std::uint32_t> lanes = membership.lane_span();
+
+            // Stage every row's control preview without publishing. The model has not moved yet.
+            try {
+                for (std::size_t row = 0; row < membership.size; ++row) {
+                    const auto& request = slots_[membership.lanes[row]];
+                    if (request == nullptr || !request->control_ready || !request->budget) {
+                        throw std::logic_error("thinking control row lost its active request");
+                    }
+                    const std::span<const TokenId> control =
+                        std::span<const TokenId>(membership.tokens)
+                            .subspan(row * membership.row_stride, membership.row_stride);
+                    const OutputDecision decision =
+                        request->output.preview_control(control, request->budget->remaining());
+                    if (decision.accepted_tokens != membership.row_stride || decision.finished()) {
+                        throw std::logic_error(
+                            "target control preview returned an invalid decision");
+                    }
+                }
+            } catch (...) {
+                for (std::size_t row = 0; row < membership.size; ++row) {
+                    const auto& request = slots_[membership.lanes[row]];
+                    if (request != nullptr) { request->output.discard_preview(); }
+                }
+                throw;
+            }
+
+            runtime::ForcedControlResult forced;
+            try {
+                forced = instance_.program->forced_control_batch(
+                    lanes, std::span<const TokenId>(membership.tokens), membership.row_stride);
+                if (forced.next_tokens.size() != membership.size) {
+                    throw std::logic_error("forced control returned an invalid token row count");
+                }
+            } catch (...) {
+                // Program state moved (or may have moved) on a shared execution unit.
+                for (std::size_t row = 0; row < membership.size; ++row) {
+                    const auto& request = slots_[membership.lanes[row]];
+                    if (request != nullptr) { request->output.discard_preview(); }
+                }
+                throw;
+            }
+
+            for (std::size_t row = 0; row < membership.size; ++row) {
+                const std::uint32_t lane = membership.lanes[row];
+                const auto& request      = slots_[lane];
+                if (request == nullptr) { continue; }
+                // Control tokens are model work even though they are not sampled; the sampled
+                // continuation is the next row token. Both consume the generation budget.
+                consume_service_work(request, membership.row_stride + 1U);
+            }
+
+            for (std::size_t row = 0; row < membership.size; ++row) {
+                const std::uint32_t lane = membership.lanes[row];
+                const auto& request      = slots_[lane];
+                if (request == nullptr) { continue; }
+                const std::span<const TokenId> control =
+                    std::span<const TokenId>(membership.tokens)
+                        .subspan(row * membership.row_stride, membership.row_stride);
+                try {
+                    auto control_output = request->output.commit_preview();
+                    request->budget->commit(membership.row_stride);
+                    request->generated.insert(request->generated.end(), control.begin(),
+                                              control.end());
+                    append_output(request, std::move(control_output));
+
+                    const TokenId next = forced.next_tokens[row];
+                    const OutputDecision decision = request->output.preview(
+                        std::span<const TokenId>(&next, 1), request->budget->remaining(),
+                        request->budget->limit_reason());
+                    if (decision.accepted_tokens != 1) {
+                        throw std::logic_error(
+                            "post-control model token was not accepted as one token");
+                    }
+                    auto next_output = request->output.commit_preview();
+                    request->budget->commit(1);
+                    request->generated.push_back(next);
+                    if (!request->first_token) { request->first_token = Clock::now(); }
+                    append_output(request, std::move(next_output));
+                    request->control_ready = false;
+                    cumulative_stats_.committed_decode_tokens += membership.row_stride + 1U;
+                    if (decision.finished()) {
+                        complete_success(request, decision.finish_reason);
+                        remove_completed_slot(lane);
+                    }
+                } catch (...) {
+                    // Output failure is request-local; the lane is torn down because model state
+                    // already includes the forced control span and its sampled continuation.
+                    if constexpr (requires(OutputSession& session) {
+                                      session.discard_preview();
+                                  }) {
+                        request->output.discard_preview();
+                    }
+                    fail_request_scope(request, lane, std::current_exception());
+                    if (slots_[lane] != nullptr) { remove_completed_slot(lane); }
+                }
+            }
+            publish_runtime_stats();
+        }
     }
 
     void run_decode_round(const RoundMembership& membership) {
@@ -1508,6 +1709,12 @@ private:
                 const bool have_pending          = expire_pending_requests();
                 const auto cancelled_at_boundary = snapshot_cancellations();
                 cancel_active_requests(cancelled_at_boundary);
+                const ControlMembership control_membership = build_control_membership();
+                if (!control_membership.empty()) {
+                    run_control_batch(control_membership);
+                    previous_unit_was_decode = true;
+                    continue;
+                }
                 const RoundMembership membership = build_round_membership();
 
                 if (prefill_lane_) {
@@ -1562,6 +1769,7 @@ private:
     const std::uint32_t max_concurrency_;
     const std::size_t max_outstanding_;
     const std::chrono::milliseconds pending_timeout_;
+    const SpeculativeBackend speculative_backend_;
     const AdmissionResources admission_capacity_;
 
     mutable std::mutex execution_mutex_;

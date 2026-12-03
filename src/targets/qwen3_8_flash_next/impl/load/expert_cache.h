@@ -135,7 +135,9 @@ public:
 
 private:
     std::uint64_t key(std::uint32_t layer, std::uint32_t expert) const noexcept;
-    std::uint32_t place(std::uint32_t layer, std::uint32_t expert);
+    // `demand_admission` admits a routed miss even while frozen: freezing disables active/tier
+    // swaps but never the correctness-mandatory placement of a routed expert.
+    std::uint32_t place(std::uint32_t layer, std::uint32_t expert, bool demand_admission = false);
     void assign(std::uint32_t slot, std::uint32_t layer, std::uint32_t expert);
     void seed(const std::filesystem::path& profile);
 

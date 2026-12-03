@@ -779,6 +779,8 @@ void test_protected_head_blocked_by_cache_residency(const q36::Frontend& fronten
 // executor must supply the allowed mask before sampling so the sampled token is from the mask.
 constexpr ninfer::TokenId kGrammarAllowed = 1;
 constexpr ninfer::TokenId kGrammarDisallowed = 2;
+constexpr ninfer::TokenId kControlFirst = 7;
+constexpr ninfer::TokenId kControlSecond = 8;
 constexpr std::size_t kGrammarMaskWords = 1;
 
 class GrammarOutputSession {
@@ -790,14 +792,44 @@ public:
     GrammarOutputSession& operator=(const GrammarOutputSession&) = delete;
 
     [[nodiscard]] rt::OutputDecision preview(std::span<const ninfer::TokenId> tokens,
-                                             std::uint32_t, ninfer::FinishReason) {
+                                             std::uint32_t remaining, ninfer::FinishReason) {
         ++preview_calls;
         last_accepted_prefix = static_cast<std::uint32_t>(tokens.size());
         previewed_total += tokens.size();
+        const bool limited = previewed_total >= output_limit_after ||
+                             tokens.size() == remaining;
+        if (thinking_budget != 0 && !thinking_applied && !control_pending && !limited) {
+            model_thinking_tokens += static_cast<std::uint32_t>(tokens.size());
+            if (model_thinking_tokens > thinking_budget) {
+                throw std::logic_error("fake thinking output exceeded its budget");
+            }
+            if (model_thinking_tokens == thinking_budget) {
+                control_pending = true;
+                return rt::OutputDecision{
+                    .accepted_tokens = static_cast<std::uint32_t>(tokens.size()),
+                    .finish_reason = ninfer::FinishReason::None,
+                    .continuation = rt::ContinuationAction::ApplyTargetControl};
+            }
+        }
         return rt::OutputDecision{.accepted_tokens = static_cast<std::uint32_t>(tokens.size()),
-                                  .finish_reason = previewed_total >= output_limit_after
-                                                       ? ninfer::FinishReason::OutputLimit
-                                                       : ninfer::FinishReason::None};
+                                  .finish_reason = limited ? ninfer::FinishReason::OutputLimit
+                                                           : ninfer::FinishReason::None};
+    }
+    [[nodiscard]] rt::OutputDecision
+    preview_control(std::span<const ninfer::TokenId> tokens, std::uint32_t remaining) {
+        if (!control_pending || tokens.size() != control_tokens.size() ||
+            !std::equal(tokens.begin(), tokens.end(), control_tokens.begin()) ||
+            tokens.size() > remaining) {
+            throw std::invalid_argument("fake control preview received an invalid span");
+        }
+        control_pending = false;
+        thinking_applied = true;
+        injected_control_tokens += static_cast<std::uint32_t>(tokens.size());
+        ++control_previews;
+        return rt::OutputDecision{.accepted_tokens = static_cast<std::uint32_t>(tokens.size())};
+    }
+    [[nodiscard]] std::span<const ninfer::TokenId> pending_control_tokens() const noexcept {
+        return control_pending ? std::span<const ninfer::TokenId>(control_tokens) : std::span<const ninfer::TokenId>{};
     }
     [[nodiscard]] rt::OutputDecision preview_terminal(ninfer::FinishReason reason) {
         return rt::OutputDecision{.accepted_tokens = 0, .finish_reason = reason};
@@ -808,7 +840,7 @@ public:
     }
     void discard_preview() noexcept { ++output_discards; }
     [[nodiscard]] std::vector<ninfer::GeneratedToolCall> take_tool_calls() noexcept { return {}; }
-    [[nodiscard]] std::uint32_t reasoning_tokens() const noexcept { return 0; }
+    [[nodiscard]] std::uint32_t reasoning_tokens() const noexcept { return model_thinking_tokens; }
     [[nodiscard]] std::optional<std::string> output_error() const noexcept { return std::nullopt; }
 
     [[nodiscard]] bool constrained() const noexcept { return true; }
@@ -827,6 +859,13 @@ public:
     std::size_t output_limit_after = 2;
     int output_commits = 0;
     int output_discards = 0;
+    std::uint32_t thinking_budget = 0;
+    std::uint32_t model_thinking_tokens = 0;
+    std::uint32_t injected_control_tokens = 0;
+    bool thinking_applied = false;
+    bool control_pending = false;
+    std::vector<ninfer::TokenId> control_tokens;
+    int control_previews = 0;
 };
 
 struct GrammarPlan {
@@ -870,7 +909,7 @@ public:
                                                            GrammarPlan&&, rt::TransientRegion) {
         (void)prompt;
         lane_active = true;
-        const ninfer::TokenId token = kGrammarAllowed;
+        prefill_token = kGrammarAllowed;
         // Mixed-unit staging: a partial first chunk keeps this lane as the staged prefill owner so
         // the executor can fold its next chunk into a mixed round with already-decoding lanes.
         const bool complete = !(mixed_enabled && partial_prefill_owner == lane);
@@ -878,7 +917,7 @@ public:
             .summary = rt::BeginSummary{.prompt_tokens = 1,
                                         .reused_prompt_tokens = 0,
                                         .prefix_reuse_path = ninfer::PrefixReusePath::FullReset},
-            .round = rt::GeneratedRound{.tokens = std::span<const ninfer::TokenId>(&token, 1)},
+            .round = rt::GeneratedRound{.tokens = std::span<const ninfer::TokenId>(&prefill_token, 1)},
             .processed_prompt_tokens = 1,
             .complete = complete,
         };
@@ -899,6 +938,17 @@ public:
         return rt::BatchedGeneratedRound{.tokens = std::span<const ninfer::TokenId>(batch_),
                                          .row_counts = {},
                                          .row_stride = 1};
+    }
+
+    [[nodiscard]] rt::ForcedControlResult
+    forced_control_batch(std::span<const std::uint32_t> lanes,
+                         std::span<const ninfer::TokenId> row_major_tokens,
+                         std::uint32_t row_stride) {
+        ++forced_control_calls;
+        forced_control_span = row_major_tokens.size();
+        forced_control_stride = row_stride;
+        std::vector<ninfer::TokenId> next(lanes.size(), kGrammarAllowed);
+        return rt::ForcedControlResult{.next_tokens = std::move(next)};
     }
 
     [[nodiscard]] rt::MixedBatchResult decode_mixed_batch(std::span<const std::uint32_t> lanes,
@@ -964,6 +1014,7 @@ public:
     void enable_logits_capture(bool) noexcept {}
 
     bool lane_active = false;
+    ninfer::TokenId prefill_token = kGrammarAllowed;
     // Mixed-unit staging (L2): pretend the target planned a mixed frame; `partial_prefill_owner`
     // is a lane whose first prefill chunk stays incomplete so it can own a staged mixed round.
     bool mixed_enabled = false;
@@ -981,6 +1032,9 @@ public:
     ninfer::TokenId last_sampled_token = kGrammarDisallowed;
     int model_commits = 0;
     int model_discards = 0;
+    int forced_control_calls = 0;
+    std::size_t forced_control_span = 0;
+    std::uint32_t forced_control_stride = 0;
     std::vector<ninfer::TokenId> batch_;
 };
 
@@ -990,11 +1044,22 @@ public:
     [[nodiscard]] q36::PreparedPrompt prepare_tokens(std::vector<ninfer::TokenId> tokens, bool = true) const {
         return frontend_.prepare_tokens(std::move(tokens));
     }
+    [[nodiscard]] GrammarOutputSession make_output_session(const q36::PreparedPrompt& prompt,
+                                                           const ninfer::StopPolicy& stop,
+                                                           const ninfer::OutputOptions& output,
+                                                           const ninfer::ToolChoice& choice,
+                                                           const ninfer::OutputConstraint& constraint) const {
+        return make_output_session(prompt, stop, output, choice, constraint,
+                                   ninfer::ThinkingControlOptions{});
+    }
     [[nodiscard]] GrammarOutputSession make_output_session(const q36::PreparedPrompt&, const ninfer::StopPolicy&,
                                                            const ninfer::OutputOptions&, const ninfer::ToolChoice&,
-                                                           const ninfer::OutputConstraint&) const {
+                                                           const ninfer::OutputConstraint&,
+                                                           const ninfer::ThinkingControlOptions& thinking) const {
         GrammarOutputSession session;
         session.output_limit_after = output_limit_after;
+        session.thinking_budget    = thinking.budget.value_or(0);
+        session.control_tokens     = {kControlFirst, kControlSecond};
         return session;
     }
 
@@ -1094,6 +1159,45 @@ void test_mixed_unit_passes_per_lane_grammar_masks_before_sampling(const q36::Fr
     }
 }
 
+void test_thinking_budget_control_batch(const q36::Frontend& frontend,
+                                        const ninfer::DeviceContext& device) {
+    GrammarFrontend grammar_frontend(frontend);
+    grammar_frontend.output_limit_after = 100;
+    GrammarInstance instance{.loaded = std::make_shared<GrammarLoaded>(GrammarLoaded{std::move(grammar_frontend)}),
+                             .program = std::make_unique<GrammarProgram>(),
+                             .request_memory = {},
+                             .kv_capacity_resolution = {}};
+    GrammarProgram& program = *instance.program;
+    rt::ConcurrentExecutor<GrammarInstance> executor(instance, executor_options(), device);
+
+    rt::ResolvedRequestOptions options;
+    options.execution.requested_output_tokens = 5;
+    options.execution.thinking.budget         = 2;
+    auto prompt = instance.loaded->frontend.prepare_tokens({0});
+    const ninfer::PromptSummary summary = prompt.summary();
+    ninfer::GenerationResult result;
+    bool ok = false;
+    try {
+        result = executor.submit(std::move(prompt), summary, 0.0, options)
+                     .wait(nullptr, ninfer::CancellationView{});
+        ok = true;
+    } catch (const std::exception& error) {
+        ++failures;
+        std::cerr << "FAIL: thinking control request failed: " << error.what() << '\n';
+    }
+    expect(ok, "thinking budget request did not complete");
+    expect(program.forced_control_calls == 1,
+           "executor did not run exactly one forced control unit");
+    expect(program.forced_control_stride == 2 && program.forced_control_span == 2,
+           "forced control unit did not receive the canonical control span");
+    const std::vector<ninfer::TokenId> expected{kGrammarAllowed, kGrammarAllowed, kControlFirst,
+                                                kControlSecond, kGrammarAllowed};
+    expect(result.generated_token_ids == expected,
+           "thinking control token accounting or ordering is incorrect");
+    expect(result.finish_reason == ninfer::FinishReason::OutputLimit,
+           "post-control token did not reach the output limit as the final token");
+}
+
 void test_qwen3_6_tool_call_generation_result(const q36::Frontend& frontend,
                                               const ninfer::DeviceContext& device) {
     ScriptedInstance instance{.loaded  = std::make_shared<ScriptedLoaded>(ScriptedLoaded{frontend}),
@@ -1156,6 +1260,7 @@ int main() {
     test_protected_head_blocked_by_cache_residency(frontend, device);
     test_grammar_masks_applied_before_sampling_and_accepted_prefix_commit(frontend, device);
     test_mixed_unit_passes_per_lane_grammar_masks_before_sampling(frontend, device);
+    test_thinking_budget_control_batch(frontend, device);
     test_qwen3_6_tool_call_generation_result(frontend, device);
     return failures == 0 ? 0 : 1;
 }

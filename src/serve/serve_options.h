@@ -85,6 +85,10 @@ struct ServeOptions {
     bool enable_thinking =
         true; // default thinking mode for the generation prompt (--no-thinking opts out)
     bool preserve_thinking = false;
+    // Server default cap on model-origin thinking tokens. When set, reaching it injects the
+    // tokenizer-derived thinking close and continues on the content channel. Implemented for the
+    // non-speculative, unconstrained text route.
+    std::optional<std::uint32_t> thinking_budget;
     // Server-level reasoning-effort default from --chat-template-kwargs. When a request omits
     // reasoning_effort this value is resolved exactly like a per-request field (capability and
     // enable_thinking checks included). Unset => the loaded template's own default applies.

@@ -88,6 +88,15 @@ public:
     [[nodiscard]] runtime::OutputDecision preview(std::span<const TokenId> tokens,
                                                    std::uint32_t budget_remaining,
                                                    FinishReason limit_reason);
+    [[nodiscard]] std::uint32_t
+    model_token_budget_remaining(std::uint32_t total_budget_remaining) const noexcept;
+    [[nodiscard]] std::span<const TokenId> pending_control_tokens() const noexcept;
+    // Accept the exact tokenizer-derived control span and close the thinking phase. This preview
+    // is transactional like `preview`: nothing is published until `commit_preview`.
+    [[nodiscard]] runtime::OutputDecision preview_control(std::span<const TokenId> tokens,
+                                                          std::uint32_t total_budget_remaining);
+    void validate_generation_capacity(std::uint32_t effective_output_tokens) const;
+    [[nodiscard]] ThinkingBudgetStats thinking_stats() const noexcept;
     [[nodiscard]] runtime::OutputDecision preview_terminal(FinishReason reason);
     // Publish this round's events transactionally. Already-published events are never retracted.
     [[nodiscard]] PublishedOutput commit_preview();
@@ -142,7 +151,8 @@ public:
                                                      const StopPolicy& caller_stop,
                                                      const OutputOptions& output = {},
                                                      const ninfer::ToolChoice& tool_choice = {},
-                                                     const ninfer::OutputConstraint& constraint = {}) const;
+                                                     const ninfer::OutputConstraint& constraint = {},
+                                                     const ThinkingControlOptions& thinking = {}) const;
     [[nodiscard]] const StopPolicy& default_stop_policy() const noexcept;
 
 private:

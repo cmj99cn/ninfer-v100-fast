@@ -121,6 +121,29 @@ int main() {
     } catch (const std::invalid_argument&) { implicit_backend_rejected = true; }
     failures += check(implicit_backend_rejected, "--draft-tokens selected a backend implicitly");
 
+    const ServeOptions thinking_budget =
+        parse({"ninfer-serve", "model.ninfer", "--thinking-budget", "64", "--spec", "none"});
+    failures += check(thinking_budget.thinking_budget.has_value() &&
+                          *thinking_budget.thinking_budget == 64,
+                      "--thinking-budget did not reach ServeOptions");
+    bool zero_thinking_budget_rejected = false;
+    try {
+        (void)parse({"ninfer-serve", "model.ninfer", "--thinking-budget", "0"});
+    } catch (const std::invalid_argument&) { zero_thinking_budget_rejected = true; }
+    failures += check(zero_thinking_budget_rejected, "zero --thinking-budget was accepted");
+    bool thinking_without_thinking_rejected = false;
+    try {
+        (void)parse({"ninfer-serve", "model.ninfer", "--thinking-budget", "16", "--no-thinking"});
+    } catch (const std::invalid_argument&) { thinking_without_thinking_rejected = true; }
+    failures += check(thinking_without_thinking_rejected,
+                      "--thinking-budget with --no-thinking was accepted");
+    bool thinking_with_spec_rejected = false;
+    try {
+        (void)parse({"ninfer-serve", "model.ninfer", "--thinking-budget", "16", "--spec", "mtp"});
+    } catch (const std::invalid_argument&) { thinking_with_spec_rejected = true; }
+    failures += check(thinking_with_spec_rejected,
+                      "--thinking-budget with a speculative backend was accepted");
+
     const ServeOptions configured = parse({"ninfer-serve",
                                            "model.ninfer",
                                            "--no-prefix-reuse",

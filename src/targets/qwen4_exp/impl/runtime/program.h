@@ -9,6 +9,7 @@
 #include "targets/qwen4_exp/impl/runtime/layouts.h"
 #include "targets/qwen4_exp/impl/runtime/prefix_cache_impl.h"
 #include "targets/qwen4_exp/impl/runtime/sampling.h"
+#include "targets/qwen4_exp/impl/runtime/sampling_state.h"
 #include "targets/qwen4_exp/impl/runtime/state_image.h"
 #include "targets/qwen4_exp/impl/runtime/text_context.h"
 #include "targets/qwen4_exp/impl/runtime/workspace_recipe.h"
@@ -128,6 +129,10 @@ public:
     decode_batch(std::span<const std::uint32_t> lanes,
                  std::span<const runtime::RoundBudget> budgets,
                  std::span<const runtime::GrammarMask> grammar_masks = {});
+    [[nodiscard]] runtime::ForcedControlResult
+    forced_control_batch(std::span<const std::uint32_t> lanes,
+                         std::span<const TokenId> row_major_tokens,
+                         std::uint32_t row_stride);
     [[nodiscard]] runtime::MixedBatchResult
     decode_mixed_batch(std::span<const std::uint32_t> lanes,
                        std::span<const runtime::RoundBudget> budgets, std::uint32_t owner_lane,
@@ -180,7 +185,11 @@ private:
                                       std::uint64_t manifest_id);
     void release_retained(std::uint32_t lane) noexcept;
     void prefill_chunk(LaneState& state, std::uint32_t begin, std::uint32_t count,
+                       const ops::SamplingConfig* sampling,
                        runtime::GrammarMask grammar_mask = {});
+    void reset_sampling_state();
+    [[nodiscard]] const ops::SamplingConfig*
+    publish_sampling(const ops::SamplingConfig& config);
     void setup_dflash2();
     void setup_prefix_cache();
     void dflash2_capture_committed(std::uint32_t start_position, std::int32_t count);
@@ -202,6 +211,7 @@ private:
     std::array<WorkspaceArena*, kMaximumDevices> workspace_ptrs_{};
     std::unique_ptr<ops::CollectiveComms> comms_;
     std::unique_ptr<TextTrunk> trunk_;
+    std::unique_ptr<DeviceSamplingState> sampling_state_;
     std::unique_ptr<GraphDecodeController> graph_;
     PrefixCacheSink prefix_sink_;
     std::unique_ptr<pc::PrefixIndex> prefix_index_;

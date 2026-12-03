@@ -18,7 +18,8 @@
 
 namespace {
 
-using Json = nlohmann::json;
+using Json        = nlohmann::json;
+using OrderedJson = nlohmann::ordered_json;
 using namespace ninfer::serve;
 
 int fail(const std::string& message) {
@@ -517,6 +518,57 @@ int test_parse_function_tools_and_choices() {
     return failures;
 }
 
+std::string rendered_tool_json(const OrderedJson& function) {
+    const OrderedJson body = {{"model", "m"},
+                              {"messages", OrderedJson::array({OrderedJson{{"role", "user"},
+                                                                            {"content", "hi"}}})},
+                              {"tools", OrderedJson::array({OrderedJson{{"type", "function"},
+                                                                        {"function", function}}})}};
+    const GenerationRequest req = parse_chat_completion_request(body, default_limits());
+    const auto tool_jsons       = translate(req).options.tool_jsons;
+    return tool_jsons.size() == 1 ? tool_jsons.front() : std::string();
+}
+
+int test_tool_definition_json_matches_upstream_renderer() {
+    int failures = 0;
+    const OrderedJson weather_parameters = {{"type", "object"},
+                                            {"properties",
+                                             OrderedJson{{"city", OrderedJson{{"type", "string"}}}}},
+                                            {"required", OrderedJson::array({"city"})}};
+
+    failures += check(
+        rendered_tool_json(OrderedJson{{"name", "get_weather"},
+                                       {"description", "Fetch weather"},
+                                       {"parameters", weather_parameters},
+                                       {"strict", true}}) ==
+            R"({"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]},"strict":true,"description":"Fetch weather"}})",
+        "strict tool renders in upstream key order with description");
+
+    failures += check(
+        rendered_tool_json(OrderedJson{{"name", "lookup"},
+                                       {"parameters", OrderedJson{{"type", "object"},
+                                                                  {"properties", OrderedJson::object()}}}}) ==
+            R"({"type":"function","function":{"name":"lookup","parameters":{"type":"object","properties":{}},"strict":false}})",
+        "absent strict renders as false with no description");
+
+    failures += check(
+        rendered_tool_json(OrderedJson{{"name", "notify"},
+                                       {"description", "Send notice"},
+                                       {"input_examples",
+                                        OrderedJson::array({OrderedJson{{"city", "Paris"}}})}}) ==
+            R"({"type":"function","function":{"name":"notify","parameters":{"type":"object","properties":{}},"strict":false,"description":"Send notice","input_examples":[{"city":"Paris"}]}})",
+        "absent strict renders description before input_examples and fills parameters");
+
+    failures += check(
+        rendered_tool_json(OrderedJson{{"name", "check"},
+                                       {"strict", false},
+                                       {"input_examples",
+                                        OrderedJson::array({OrderedJson{{"city", "Paris"}}})}}) ==
+            R"({"type":"function","function":{"name":"check","parameters":{"type":"object","properties":{}},"strict":false,"input_examples":[{"city":"Paris"}]}})",
+        "explicit false strict renders input_examples without description");
+    return failures;
+}
+
 int test_parse_tool_history_messages() {
     int failures    = 0;
     const Json body = {
@@ -820,6 +872,7 @@ int main() {
     failures += test_parse_media_in_translate();
     failures += test_reject_unsupported();
     failures += test_parse_function_tools_and_choices();
+    failures += test_tool_definition_json_matches_upstream_renderer();
     failures += test_parse_tool_history_messages();
     failures += test_parse_stop_and_max_tokens();
     failures += test_parse_sampling_carried();

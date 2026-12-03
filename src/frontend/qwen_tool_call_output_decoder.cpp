@@ -1,5 +1,7 @@
 #include "frontend/qwen_tool_call_output_decoder.h"
 
+#include "frontend/qwen_tool_call_parser.h"
+
 #include <algorithm>
 #include <cctype>
 #include <cmath>
@@ -322,6 +324,48 @@ bool parse_tool_schema(const ninfer::ToolDeclaration& tool, Json& schema) {
     return !schema.is_discarded() && schema.is_object();
 }
 
+// Project the shared tool contract onto the relaxed parser's shape contract. Only declared
+// parameters survive, and each keeps its schema-directed encoding so typed arguments stay typed.
+QwenToolShapeContracts make_shape_contracts(const ninfer::ToolCallOutputContract& contract) {
+    QwenToolShapeContracts shape_contracts;
+    for (const ninfer::ToolDeclaration& tool : contract.tools) {
+        QwenToolShapeContract shape;
+        shape.name = tool.name;
+        Json schema;
+        if (parse_tool_schema(tool, schema)) {
+            const auto properties = schema.find("properties");
+            if (properties != schema.end() && properties->is_object()) {
+                for (auto property = properties->begin(); property != properties->end(); ++property) {
+                    QwenToolValueContract value;
+                    value.name = property.key();
+                    value.encoding = schema_admits_string(&*property)
+                                         ? QwenToolValueContract::Encoding::String
+                                         : QwenToolValueContract::Encoding::Json;
+                    shape.parameters.push_back(std::move(value));
+                }
+            }
+        }
+        shape_contracts.tools.push_back(std::move(shape));
+    }
+    return shape_contracts;
+}
+
+// Structural BFCL answer plan: an array whose first group is a list of strings and at least one
+// string carries a Qwen tool call. Ordinary JSON arrays of objects never match.
+bool looks_like_answer_array(const Json& document) {
+    if (!document.is_array() || document.empty()) { return false; }
+    const Json& group = document.front().is_array() ? document.front() : document;
+    if (!group.is_array()) { return false; }
+    bool saw_tool_call = false;
+    for (const Json& item : group) {
+        if (!item.is_string()) { return false; }
+        if (item.get_ref<const std::string&>().find("<tool_call>") != std::string::npos) {
+            saw_tool_call = true;
+        }
+    }
+    return saw_tool_call;
+}
+
 Json decode_arguments(const Json& schema, const ScannedCall& call) {
     Json arguments = Json::object();
     for (const Parameter& parameter : call.parameters) {
@@ -406,16 +450,47 @@ void ToolCallOutputDecoder::emit_call(std::vector<ninfer::OutputEvent>& out,
     ++completed_calls_;
 }
 
-std::vector<ninfer::OutputEvent> ToolCallOutputDecoder::feed(std::string_view bytes) {
-    std::vector<ninfer::OutputEvent> out;
-    if (finished_) { return out; }
-
-    if (!tool_enabled()) {
-        emit_plain(out, bytes);
-        return out;
+void ToolCallOutputDecoder::emit_answer_calls(std::vector<ninfer::OutputEvent>& out,
+                                              const QwenToolTextOutput& parsed) {
+    for (const QwenToolTextCall& call : parsed.calls) {
+        if (!name_allowed(call.name)) { continue; }
+        if (!contract_.parallel && completed_calls_ != 0) { break; }
+        const std::uint32_t index = tool_index_;
+        out.push_back(ninfer::ToolCallStart{.index = index, .name = call.name});
+        out.push_back(ninfer::ToolArgumentsDelta{
+            .index = index, .text = call.arguments_json, .parameter_complete = true});
+        out.push_back(ninfer::ToolCallEnd{.index = index, .status = ninfer::ToolCallStatus::Complete});
+        tool_calls_.push_back(ninfer::GeneratedToolCall{.name = call.name,
+                                                        .arguments_json = call.arguments_json,
+                                                        .status = ninfer::ToolCallStatus::Complete});
+        tool_index_ = index + 1;
+        ++completed_calls_;
     }
+}
 
-    pending_.append(bytes);
+ToolCallOutputDecoder::LeadCheck
+ToolCallOutputDecoder::check_leading_answer_array(std::vector<ninfer::OutputEvent>& out) {
+    if (leading_checked_ || in_tool_call_) { return LeadCheck::Proceed; }
+    const std::string_view view = trim(pending_);
+    if (view.empty()) { return LeadCheck::Hold; }
+    if (view.front() != '[') {
+        leading_checked_ = true;
+        return LeadCheck::Proceed;
+    }
+    const Json document = Json::parse(view.begin(), view.end(), nullptr, false);
+    if (document.is_discarded()) { return LeadCheck::Hold; }
+    leading_checked_ = true;
+    if (!looks_like_answer_array(document)) { return LeadCheck::Proceed; }
+
+    // Consume the whole plan even when every call is filtered out; the raw array is never content.
+    const QwenToolTextOutput parsed =
+        parse_qwen_tool_call_dialect(pending_, 256, make_shape_contracts(contract_));
+    if (parsed.is_tool_call_response) { emit_answer_calls(out, parsed); }
+    pending_.clear();
+    return LeadCheck::Consumed;
+}
+
+void ToolCallOutputDecoder::scan_pending(std::vector<ninfer::OutputEvent>& out) {
     for (;;) {
         if (!in_tool_call_) {
             const std::size_t open = pending_.find(kToolCallOpen);
@@ -426,7 +501,7 @@ std::vector<ninfer::OutputEvent> ToolCallOutputDecoder::feed(std::string_view by
                     emit_plain(out, std::string_view(pending_).substr(0, safe));
                     pending_.erase(0, safe);
                 }
-                return out;
+                return;
             }
             if (open != 0) {
                 emit_plain(out, std::string_view(pending_).substr(0, open));
@@ -436,7 +511,7 @@ std::vector<ninfer::OutputEvent> ToolCallOutputDecoder::feed(std::string_view by
             in_tool_call_ = true;
         } else {
             const std::size_t close = pending_.find(kToolCallClose);
-            if (close == std::string::npos) { return out; }
+            if (close == std::string::npos) { return; }
             const std::string inside = pending_.substr(0, close);
             pending_.erase(0, close + kToolCallClose.size());
             in_tool_call_ = false;
@@ -445,12 +520,37 @@ std::vector<ninfer::OutputEvent> ToolCallOutputDecoder::feed(std::string_view by
     }
 }
 
+std::vector<ninfer::OutputEvent> ToolCallOutputDecoder::feed(std::string_view bytes) {
+    std::vector<ninfer::OutputEvent> out;
+    if (finished_) { return out; }
+
+    if (!tool_enabled()) {
+        emit_plain(out, bytes);
+        return out;
+    }
+
+    pending_.append(bytes);
+    if (check_leading_answer_array(out) != LeadCheck::Proceed) { return out; }
+    scan_pending(out);
+    return out;
+}
+
 std::vector<ninfer::OutputEvent> ToolCallOutputDecoder::finish(ninfer::FinishReason reason) {
     std::vector<ninfer::OutputEvent> out;
     if (finished_) { return out; }
     finished_ = true;
 
     if (tool_enabled()) {
+        // A leading array that never became a complete/valid answer plan is not a tool call;
+        // release it through the ordinary scanner so no tool markup leaks or is lost.
+        const LeadCheck lead = check_leading_answer_array(out);
+        if (lead == LeadCheck::Hold) {
+            leading_checked_ = true;
+            scan_pending(out);
+        } else if (lead == LeadCheck::Proceed && !pending_.empty()) {
+            scan_pending(out);
+        }
+
         if (in_tool_call_) {
             const ScannedCall call = scan_call(pending_);
             close_incomplete(out, call.name, call.args_prefix);

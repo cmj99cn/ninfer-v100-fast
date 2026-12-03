@@ -96,10 +96,12 @@ struct SpeculativeOptions {
 };
 
 // Expert residency policy for the qwen3.8-flash-next package. `Resident` keeps the demand-filled
-// (or profile-frozen) slot set untouched. `Layered` adds routing-driven swaps between slots, but
-// with `--expert-cache-profile` it degrades to `Resident`: a static profile already freezes the
-// optimal zero-miss set, and in this fork every miss is an H2D copy plus GPU recompute, so swapping
-// that set out can only add bus traffic without moving any bytes off the bus.
+// (or profile-seeded) slot set untouched. `Layered` adds routing-driven swaps between slots, but
+// with `--expert-cache-profile` it degrades to `Resident`: the profile is only a residency seed and
+// prefetch/eviction hint, not a zero-miss correctness contract. A routed expert that misses is
+// still admitted on demand (correctness first); freezing disables only active swaps. In this fork
+// every miss is an H2D copy plus GPU recompute, so proactively swapping the seed set out can only
+// add bus traffic without moving any bytes off the bus.
 enum class ExpertMode : std::uint8_t {
     Resident,
     Layered,
@@ -314,11 +316,19 @@ struct PrefixReuseHint {
     [[nodiscard]] bool valid() const noexcept { return manifest_id != 0 && frontier > 0; }
 };
 
+struct ThinkingControlOptions {
+    // Positive maximum accepted model-origin tokens while the thinking phase remains open.
+    // Omitted means unlimited. Injected target-control tokens consume the total output budget but
+    // not this model-origin budget.
+    std::optional<std::uint32_t> budget;
+};
+
 struct ExecutionOptions {
     SamplingOverrides sampling;
     std::uint32_t requested_output_tokens = 0;
     bool allow_prefix_reuse               = true;
     PrefixReuseHint prefix_reuse_hint;
+    ThinkingControlOptions thinking;
 };
 
 struct OutputOptions {
@@ -637,6 +647,15 @@ struct SpeculativeStats {
     std::vector<std::uint64_t> accepted_per_position;
 };
 
+struct ThinkingBudgetStats {
+    std::optional<std::uint32_t> configured_budget;
+    // Model-origin tokens accepted while capped thinking remained open.
+    std::uint32_t model_thinking_tokens = 0;
+    // Complete tokenizer-derived target-control suffix committed by the Engine.
+    std::uint32_t injected_tokens = 0;
+    bool applied                  = false;
+};
+
 enum class PrefixReusePath : std::uint8_t {
     FullReset,
     AppendAtFrontier,
@@ -700,6 +719,7 @@ struct GenerationResult {
     std::vector<GeneratedToolCall> tool_calls;
     GenerationTimings timings;
     SpeculativeStats speculative;
+    ThinkingBudgetStats thinking;
 };
 
 struct ArenaMemorySummary {

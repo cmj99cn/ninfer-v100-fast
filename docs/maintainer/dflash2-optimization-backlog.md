@@ -114,6 +114,10 @@ T=6 verify per-op（两卡合计 ms/round，括号为 T6/T1 缩放）：
   37.66 / 1271 miss；cache 20000 + warmup 512 在 30 min 内未完成（miss/同步过重）。工作集在
   15 GB 内放得下（profile 0 miss 证明），故为**策略抖动**而非容量。潜在 2–4×，但只作用于部署路径。
   下一步（若实施）：追踪 miss/evict 模式，确认抖动，A/B 保留策略（pin 热集 / LFU / 复用保留）。
+  注：`--expert-cache-profile` 现为**驻留种子**，集外路由 miss 会按需加载，不再静默丢弃 expert
+  （fix A，2026-12-03）。上表 "0 miss" 是画像覆盖到的负载；无 profile 仍正确、只是更慢。frozen
+  下 decode 现每层有一次 probe 事件同步，profile 0-miss 吞吐需重测（见
+  `expert-cache-correctness-and-perf-roadmap.md`）。
 
 ### base 设备侧（带 profile 栅门，剩余 ~3–6%，风险高）
 

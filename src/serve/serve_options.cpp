@@ -221,7 +221,7 @@ std::string serve_usage_text(const char* argv0) {
 
            "[--default-max-tokens N] "
              "[--vision] [--cuda-graph|--no-cuda-graph] [--no-prefix-reuse] [--prefix-cache] "
-               "[--host-cache-mib N] [--expert-cache-mib auto|N] [--expert-cache-profile PATH] [--expert-mode resident|layered] [--expert-residency device|host|disk] [--expert-host-mib N] [--expert-dma-share F|auto] [--expert-cpu-threads N] [--expert-prewarm 0|1|auto] [--prewarm-reserve-gib N] [--lm-head-draft] [--no-thinking] [--preserve-thinking] "
+               "[--host-cache-mib N] [--expert-cache-mib auto|N] [--expert-cache-profile PATH] [--expert-mode resident|layered] [--expert-residency device|host|disk] [--expert-host-mib N] [--expert-dma-share F|auto] [--expert-cpu-threads N] [--expert-prewarm 0|1|auto] [--prewarm-reserve-gib N] [--lm-head-draft] [--no-thinking] [--thinking-budget N] [--preserve-thinking] "
             "[--chat-template-kwargs JSON] [--cors] "
            "[--temperature F] [--top-p F] [--top-k N] [--min-p F] [--presence-penalty F] "
            "[--frequency-penalty F] [--seed N] [--greedy]\n"
@@ -270,6 +270,9 @@ std::string serve_usage_text(const char* argv0) {
             "       --expert-dma-share F|auto sets the CPU share of a narrow call's missing experts\n"
             "       (default 0: copy every miss to the GPU; auto fits the share to the machine).\n"
             "       --expert-cpu-threads N bounds that host pool (0: automatic).\n"
+            "       --thinking-budget caps model-origin thinking tokens; injected control tokens\n"
+            "       consume the output budget but not this budget. Requires --spec none and a\n"
+            "       non-grammar (no tool constraint) request; constrained requests ignore it.\n"
             "       --preserve-thinking retains closed-turn assistant reasoning in later prompts\n"
             "       --chat-template-kwargs sets default chat-template options as a JSON object, e.g.\n"
             "       '{\"preserve_thinking\": true, \"reasoning_effort\": \"low\"}'. Supported keys are\n"
@@ -540,6 +543,13 @@ ServeOptions parse_serve_options(int argc, char** argv) {
                 parse_nonnegative_int(require_value("--prewarm-reserve-gib"), "prewarm-reserve-gib"));
         } else if (arg == "--lm-head-draft") {
             options.speculative.proposal_head = ProposalHead::Optimized;
+        } else if (arg == "--thinking-budget") {
+            const int budget =
+                parse_nonnegative_int(require_value("--thinking-budget"), "thinking-budget");
+            if (budget == 0) {
+                throw std::invalid_argument("--thinking-budget must be positive");
+            }
+            options.thinking_budget = static_cast<std::uint32_t>(budget);
         } else if (arg == "--no-thinking") {
             options.enable_thinking      = false;
             enable_thinking_explicit     = true;
@@ -587,6 +597,16 @@ ServeOptions parse_serve_options(int argc, char** argv) {
         throw std::invalid_argument(
             "--chat-template-kwargs reasoning_effort cannot be combined with disabled thinking "
             "(--no-thinking / enable_thinking=false)");
+    }
+    if (options.thinking_budget && !options.enable_thinking) {
+        throw std::invalid_argument(
+            "--thinking-budget cannot be combined with disabled thinking "
+            "(--no-thinking / enable_thinking=false)");
+    }
+    if (options.thinking_budget && options.speculative.backend != SpeculativeBackend::None) {
+        throw std::invalid_argument(
+            "--thinking-budget requires --spec none; speculative backends do not implement "
+            "forced thinking close");
     }
     if (options.groups == 0) { throw std::invalid_argument("--groups must be positive"); }
     if (group_devices_explicit) {

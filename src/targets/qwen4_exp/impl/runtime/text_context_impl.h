@@ -6,6 +6,7 @@
 #include "core/tensor.h"
 #include "ninfer/ops/allreduce.h"
 #include "ninfer/ops/argmax.h"
+#include "ninfer/ops/cast.h"
 #include "ninfer/ops/causal_conv1d_silu.h"
 #include "ninfer/ops/embedding.h"
 #include "ninfer/ops/gated_delta_net.h"
@@ -93,6 +94,10 @@
 
 #ifndef NINFER_QWEN4EXP_GRAPH_SCALARS_SRC
 #define NINFER_QWEN4EXP_GRAPH_SCALARS_SRC(rank, value, label) (&(value))
+#endif
+
+#ifndef NINFER_QWEN4EXP_GRAPH_SAMPLING_POSITION_SRC
+#define NINFER_QWEN4EXP_GRAPH_SAMPLING_POSITION_SRC(rank, value) (&(value))
 #endif
 
 #ifndef NINFER_QWEN4EXP_GRAPH_WINNER_PTR
@@ -841,17 +846,20 @@ inline void TextTrunk::commit_verified_span(std::span<const TokenId> verify_toke
 }
 
 inline TokenId TextTrunk::prefill(std::span<const TokenId> tokens,
+                                 const ops::SamplingConfig* sampling,
                                  const runtime::GrammarMask& grammar_mask) {
-    return forward(tokens, {}, grammar_mask);
+    return forward(tokens, sampling, ops::kSamplePurposePrefill, {}, grammar_mask);
 }
 
-inline TokenId TextTrunk::decode(TokenId token, const runtime::GrammarMask& grammar_mask) {
-    return forward(std::span<const TokenId>{&token, 1}, {}, grammar_mask);
+inline TokenId TextTrunk::decode(TokenId token, const ops::SamplingConfig* sampling,
+                                 const runtime::GrammarMask& grammar_mask) {
+    return forward(std::span<const TokenId>{&token, 1}, sampling, ops::kSamplePurposeDecode, {},
+                   grammar_mask);
 }
 
 inline std::vector<TokenId> TextTrunk::decode_span(std::span<const TokenId> tokens) {
     std::vector<std::int32_t> winners(tokens.size());
-    forward(tokens, std::span<std::int32_t>{winners});
+    forward(tokens, nullptr, ops::kSamplePurposeDecode, std::span<std::int32_t>{winners});
     std::vector<TokenId> result(tokens.size());
     for (std::size_t index = 0; index < winners.size(); ++index) {
         result[index] = static_cast<TokenId>(winners[index]);
@@ -1290,6 +1298,7 @@ inline std::vector<std::int32_t> grammar_masked_winners(const Tensor& logits, st
 }
 
 inline TokenId TextTrunk::forward(std::span<const TokenId> tokens,
+                                  const ops::SamplingConfig* sampling, std::int32_t sampling_purpose,
                                   std::span<std::int32_t> winner_out,
                                   const runtime::GrammarMask& grammar_mask) {
     const std::int32_t T = static_cast<std::int32_t>(tokens.size());
@@ -1606,6 +1615,10 @@ inline TokenId TextTrunk::forward(std::span<const TokenId> tokens,
 
     std::array<Weight, kMaximumDevices> head{};
     std::array<Tensor, kMaximumDevices> winner{};
+    const std::int32_t sampling_position =
+        sampling_purpose == ops::kSamplePurposePrefill
+            ? static_cast<std::int32_t>(base_position) + T
+            : static_cast<std::int32_t>(base_position) + T - 1;
     for_each_rank([&](int rank) {
         const auto slot = static_cast<std::size_t>(rank);
         NINFER_QWEN4EXP_DIAG_OP_BEGIN("head_mix");
@@ -1653,10 +1666,37 @@ inline TokenId TextTrunk::forward(std::span<const TokenId> tokens,
         NINFER_QWEN4EXP_LAST_STAGE(sample[slot], logits[slot]);
         winner[slot] = activations_[slot]->alloc(DType::I32, {T});
         if (!grammar_mask.active()) {
-            NINFER_QWEN4EXP_DIAG_OP_BEGIN("argmax");
-            ops::argmax(logits[slot], winner[slot], TextConfig::vocab, stream_for(rank));
-            NINFER_QWEN4EXP_DIAG_OP_END("argmax");
-            NINFER_QWEN4EXP_DIAG_MARK("argmax");
+            if (sampling != nullptr) {
+                // The committed token of a chunk is drawn from its last logits column only. Sampling
+                // belongs to rank 0 alone: the vocabulary-split head has already gathered the full
+                // logits there, and the device sampling record and its penalties name rank-0 device
+                // memory that a peer stream must never touch.
+                if (rank == 0) {
+                    Tensor position = activations_[slot]->alloc(DType::I32, {1});
+                    CUDA_CHECK(cudaMemcpyAsync(
+                        position.data,
+                        NINFER_QWEN4EXP_GRAPH_SAMPLING_POSITION_SRC(rank, sampling_position),
+                        sizeof(std::int32_t), cudaMemcpyHostToDevice, stream_for(rank)));
+                    Tensor logits_last = logits[slot].slice(1, T - 1, 1);
+                    Tensor winner_last = winner[slot].slice(0, T - 1, 1);
+                    Tensor sample_logits = logits_last;
+                    if constexpr (kTextActivationDtype == DType::FP16) {
+                        // sample() consumes BF16 logits; the text runtime stores FP16 activations.
+                        sample_logits = workspaces_[slot]->alloc(DType::BF16, {TextConfig::vocab, 1});
+                        ops::cast_fp16_to_bf16(logits_last, sample_logits, stream_for(rank));
+                    }
+                    NINFER_QWEN4EXP_DIAG_OP_BEGIN("sample");
+                    ops::sample(sample_logits, winner_last, TextConfig::vocab, sampling, position,
+                                sampling_purpose, *workspaces_[slot], stream_for(rank));
+                    NINFER_QWEN4EXP_DIAG_OP_END("sample");
+                    NINFER_QWEN4EXP_DIAG_MARK("sample");
+                }
+            } else {
+                NINFER_QWEN4EXP_DIAG_OP_BEGIN("argmax");
+                ops::argmax(logits[slot], winner[slot], TextConfig::vocab, stream_for(rank));
+                NINFER_QWEN4EXP_DIAG_OP_END("argmax");
+                NINFER_QWEN4EXP_DIAG_MARK("argmax");
+            }
         }
     });
 

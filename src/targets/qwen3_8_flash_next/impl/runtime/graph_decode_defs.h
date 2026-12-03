@@ -23,6 +23,7 @@ inline GraphDecodeController::GraphDecodeController(
         const auto slot = static_cast<std::size_t>(rank);
         inputs.ids[slot]       = std::make_unique<PinnedHostBuffer>(16);
         inputs.positions[slot] = std::make_unique<PinnedHostBuffer>(16);
+        inputs.sampling_positions[slot] = std::make_unique<PinnedHostBuffer>(16);
         inputs.scalars[slot]   = std::make_unique<PinnedHostBuffer>(16);
         inputs.winner[slot]    = std::make_unique<PinnedHostBuffer>(16);
         devices_[slot]         = execution_.dev[slot]->device;
@@ -45,6 +46,7 @@ inline void GraphDecodeController::fill_inputs(TokenId token, std::uint32_t posi
         const auto slot = static_cast<std::size_t>(rank);
         std::memcpy(inputs.ids[slot]->data(), &token_bits, 4);
         std::memcpy(inputs.positions[slot]->data(), &position_bits, 4);
+        std::memcpy(inputs.sampling_positions[slot]->data(), &position_bits, 4);
         std::memcpy(inputs.scalars[slot]->data(), scalars, sizeof(scalars));
         std::memset(inputs.winner[slot]->data(), 0, 4);
     }

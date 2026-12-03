@@ -820,6 +820,13 @@ rank's experts, so an explicit `--expert-cache-mib N` must hold at least 256 pai
 often a pair is read from the artifact, never the arithmetic: a warm run and a run with reloads
 produce bit-identical logits.
 
+`--expert-cache-profile PATH` seeds the resident set from a static hot-to-cold list and freezes
+proactive (layered/tier) swaps for the profiled workload. It is a residency hint, not a zero-miss
+correctness contract: a routed expert that is not resident is still admitted on demand (an artifact
+read plus GPU recompute) even while the profile is frozen, so an out-of-profile prompt stays correct
+and only pays the reload cost. The frozen zero-miss fast path applies only while routing stays
+inside the seeded set.
+
 The public Engine route is wired for this two-rank package. One Engine owns one resident model on
 `devices = {0, 1}`, admits one active request, and runs the text trunk eagerly; it does not plan a
 mixed decode unit and does not retain lanes across requests. The 262144-token profile uses

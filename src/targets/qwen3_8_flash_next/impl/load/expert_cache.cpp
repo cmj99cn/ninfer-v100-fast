@@ -203,8 +203,9 @@ void ExpertCache::assign(std::uint32_t slot, std::uint32_t layer, std::uint32_t 
     prefetch_hold_[slot]         = 0;
 }
 
-std::uint32_t ExpertCache::place(std::uint32_t layer, std::uint32_t expert) {
-    if (frozen_) {
+std::uint32_t ExpertCache::place(std::uint32_t layer, std::uint32_t expert,
+                                 bool demand_admission) {
+    if (frozen_ && !demand_admission) {
         throw std::logic_error("the expert cache residency is frozen; a miss cannot be admitted");
     }
     const auto slots = static_cast<std::uint32_t>(plan_.pairs);
@@ -418,7 +419,7 @@ std::uint32_t ExpertCache::load(std::uint32_t layer, std::uint32_t expert) {
         return static_cast<std::uint32_t>(slot);
     }
     ++stats_.miss_count;
-    return place(layer, expert);
+    return place(layer, expert, /*demand_admission=*/true);
 }
 
 std::uint32_t ExpertCache::install(std::uint32_t layer, std::uint32_t expert) {

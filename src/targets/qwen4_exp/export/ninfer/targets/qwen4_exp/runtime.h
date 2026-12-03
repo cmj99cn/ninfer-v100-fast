@@ -164,6 +164,12 @@ public:
     decode_batch(std::span<const std::uint32_t> lanes,
                  std::span<const runtime::RoundBudget> budgets,
                  std::span<const runtime::GrammarMask> grammar_masks = {});
+    // Feed the forced control span into the active lane's model state and return the model-origin
+    // token sampled after it. `row_major_tokens` is lane-major, `row_stride` tokens per lane.
+    [[nodiscard]] runtime::ForcedControlResult
+    forced_control_batch(std::span<const std::uint32_t> lanes,
+                         std::span<const TokenId> row_major_tokens,
+                         std::uint32_t row_stride);
     [[nodiscard]] runtime::MixedBatchResult
     decode_mixed_batch(std::span<const std::uint32_t> lanes,
                        std::span<const runtime::RoundBudget> budgets, std::uint32_t owner_lane,

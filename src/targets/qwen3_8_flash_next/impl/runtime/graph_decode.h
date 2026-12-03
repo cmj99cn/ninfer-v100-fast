@@ -22,6 +22,7 @@ namespace ninfer::targets::qwen3_8_flash_next::detail {
 struct GraphDecodeInputs {
     std::array<std::unique_ptr<PinnedHostBuffer>, kMaximumDevices> ids;
     std::array<std::unique_ptr<PinnedHostBuffer>, kMaximumDevices> positions;
+    std::array<std::unique_ptr<PinnedHostBuffer>, kMaximumDevices> sampling_positions;
     std::array<std::unique_ptr<PinnedHostBuffer>, kMaximumDevices> scalars;
     std::array<std::unique_ptr<PinnedHostBuffer>, kMaximumDevices> winner;
     std::unique_ptr<PinnedHostBuffer> logits_buffer;
@@ -56,6 +57,12 @@ inline std::int32_t* graph_decode_scalar(int rank, const char* label) {
                ninfer::targets::qwen3_8_flash_next::detail::graph_decode_inputs()           \
                    .positions[static_cast<std::size_t>(rank)]->data())                      \
          : static_cast<const void*>((host_positions).data()))
+#define NINFER_QWEN4EXP_GRAPH_SAMPLING_POSITION_SRC(rank, value)                          \
+    (ninfer::targets::qwen3_8_flash_next::detail::graph_decode_inputs().active             \
+         ? static_cast<const void*>(                                                        \
+               ninfer::targets::qwen3_8_flash_next::detail::graph_decode_inputs()           \
+                   .sampling_positions[static_cast<std::size_t>(rank)]->data())             \
+         : static_cast<const void*>(&(value)))
 #define NINFER_QWEN4EXP_GRAPH_SCALARS_SRC(rank, value, label)                              \
     (ninfer::targets::qwen3_8_flash_next::detail::graph_decode_inputs().active             \
          ? static_cast<const void*>(                                                        \

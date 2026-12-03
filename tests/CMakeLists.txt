@@ -116,6 +116,7 @@ ninfer_add_test(ninfer_flash_next_sharding_test
 ninfer_add_test(ninfer_flash_next_mtp_bindings_test
   SOURCES targets/qwen3_8_flash_next/test_mtp_bindings.cpp
   LIBRARIES ninfer_flash_next_package)
+set_tests_properties(ninfer_flash_next_mtp_bindings_test PROPERTIES SKIP_RETURN_CODE 77)
 add_test(NAME ninfer_flash_next_mtp_bindings_artifact_test
   COMMAND ninfer_flash_next_mtp_bindings_test)
 set_tests_properties(ninfer_flash_next_mtp_bindings_artifact_test PROPERTIES SKIP_RETURN_CODE 77)
@@ -483,6 +484,14 @@ ninfer_add_test(ninfer_qwen4_exp_frontend_test
 target_include_directories(ninfer_qwen4_exp_frontend_test PRIVATE
   ${PROJECT_SOURCE_DIR}/src/targets/qwen4_exp/export)
 set_tests_properties(ninfer_qwen4_exp_frontend_test PROPERTIES SKIP_RETURN_CODE 77)
+# Minimal-GPU: the ordinary-route device sampling record and its penalty counters. The sampler
+# itself is covered by tests/ops/test_sampling.cpp; this protects the target's publish/reset
+# hand-off and the greedy bit-identity claim.
+ninfer_add_test(ninfer_qwen4_exp_sampling_state_test
+  SOURCES targets/qwen4_exp/test_sampling_state.cpp
+  LIBRARIES ninfer_ops)
+target_link_libraries(ninfer_qwen4_exp_sampling_state_test PRIVATE CUDA::cudart)
+set_tests_properties(ninfer_qwen4_exp_sampling_state_test PROPERTIES SKIP_RETURN_CODE 77)
 ninfer_add_test(ninfer_qwen4_exp_prefix_publish_test
   SOURCES targets/qwen4_exp/test_prefix_publish.cpp)
 # Real-artifact Engine-level gate for F1: warm a 128-token prefill through the public Engine, then

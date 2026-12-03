@@ -168,6 +168,13 @@ runtime::BatchedGeneratedRound Program<Variant>::decode_batch(
 }
 
 template <>
+runtime::ForcedControlResult Program<Variant>::forced_control_batch(
+    std::span<const std::uint32_t> lanes, std::span<const TokenId> row_major_tokens,
+    std::uint32_t row_stride) {
+    return impl_->forced_control_batch(lanes, row_major_tokens, row_stride);
+}
+
+template <>
 runtime::MixedBatchResult Program<Variant>::decode_mixed_batch(
     std::span<const std::uint32_t> lanes, std::span<const runtime::RoundBudget> budgets,
     std::uint32_t owner_lane, std::span<const runtime::GrammarMask> grammar_masks) {

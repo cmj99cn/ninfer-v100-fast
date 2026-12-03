@@ -552,6 +552,142 @@ int test_core_decoder_duplicate_parameter_never_complete() {
     return failures;
 }
 
+// ---- BFCL JSON answer arrays must produce structured core output, never content ----
+
+ninfer::ToolCallOutputContract make_answer_array_contract() {
+    ninfer::ToolCallOutputContract contract;
+    ninfer::ToolDeclaration tool;
+    tool.name = "get_forecast";
+    tool.strict = false;
+    tool.parameters_json = R"({"type":"object","properties":{"city":{"type":"string"},"days":{"type":"integer"}},"required":["city","days"]})";
+    contract.tools.push_back(tool);
+    return contract;
+}
+
+// BFCL delivers the whole answer plan as a JSON array of groups; the first group is a list of
+// Qwen tool-call strings. The relaxed dialect has no '>' after the function name and bare tags.
+std::string answer_array_text() {
+    const std::string first =
+        "<tool_call>\n<function=get_forecast>\n<parameter=city>\nBeijing\n</parameter>\n"
+        "<parameter=days>\n2\n</parameter>\n</function>\n</tool_call>";
+    const std::string second =
+        "<tool_call>\n<function=get_forecast\n<parameter=city>\nParis\n</parameter>\n"
+        "<parameter=days>\n3\n</parameter>\n<parameter=undeclared>\nignored\n</parameter=\n"
+        "</function>\n</tool_call>";
+    nlohmann::json answer = nlohmann::json::array();
+    answer.push_back(nlohmann::json::array({first, second}));
+    answer.push_back(nlohmann::json::array({std::string()}));
+    return answer.dump(2);
+}
+
+int test_answer_array_produces_structured_calls() {
+    const std::string text = answer_array_text();
+    int failures           = 0;
+
+    ninfer::qwen_frontend::ToolCallOutputDecoder whole(make_answer_array_contract());
+    auto events = whole.feed(text);
+    auto tail   = whole.finish(ninfer::FinishReason::StopToken);
+    events.insert(events.end(), tail.begin(), tail.end());
+    const auto calls = whole.take_tool_calls();
+
+    failures += check(calls.size() == 2, "answer array yields two structured calls");
+    failures += check(!whole.error().has_value(), "answer array has no output error");
+    if (calls.size() == 2) {
+        const auto first  = nlohmann::json::parse(calls[0].arguments_json, nullptr, false);
+        const auto second = nlohmann::json::parse(calls[1].arguments_json, nullptr, false);
+        failures += check(calls[0].name == "get_forecast" && calls[1].name == "get_forecast",
+                          "answer array calls keep the declared name");
+        failures += check(calls[0].status == ninfer::ToolCallStatus::Complete &&
+                              calls[1].status == ninfer::ToolCallStatus::Complete,
+                          "answer array calls are Complete");
+        failures += check(!first.is_discarded() && first.is_object() &&
+                              first["city"] == "Beijing" && first["days"] == 2,
+                          "answer array keeps typed declarative arguments");
+        failures += check(!second.is_discarded() && second.is_object() &&
+                              second["city"] == "Paris" && second["days"] == 3 &&
+                              !second.contains("undeclared"),
+                          "answer array filters undeclared parameters");
+    }
+
+    bool leaked       = false;
+    bool complete_end = false;
+    for (const auto& event : events) {
+        if (const auto* delta = std::get_if<ninfer::OutputDelta>(&event)) {
+            leaked = leaked || delta->text.find("<tool_call>") != std::string::npos ||
+                     delta->text.find("get_forecast") != std::string::npos ||
+                     delta->text.find('[') != std::string::npos;
+        }
+        if (const auto* end = std::get_if<ninfer::ToolCallEnd>(&event)) {
+            complete_end = complete_end || end->status == ninfer::ToolCallStatus::Complete;
+        }
+    }
+    failures += check(complete_end, "answer array emits ToolCallEnd(Complete)");
+    failures += check(!leaked, "answer array is never published as content");
+
+    ninfer::qwen_frontend::ToolCallOutputDecoder chunked(make_answer_array_contract());
+    (void)run_chunks(chunked, text, {1, 2, 5, 13, 40, 97, 210});
+    failures += check(chunked.take_tool_calls() == calls,
+                      "chunked answer array yields identical structured calls");
+    return failures;
+}
+
+int test_answer_array_ordinary_json_text_stays_content() {
+    const std::string text = R"([{"city":"Beijing"},{"city":"Paris"}])";
+    ninfer::qwen_frontend::ToolCallOutputDecoder decoder(make_answer_array_contract());
+    auto events = decoder.feed(text);
+    auto tail   = decoder.finish(ninfer::FinishReason::StopToken);
+    events.insert(events.end(), tail.begin(), tail.end());
+    std::string content;
+    bool tool_event = false;
+    for (const auto& event : events) {
+        if (const auto* delta = std::get_if<ninfer::OutputDelta>(&event)) { content += delta->text; }
+        else { tool_event = true; }
+    }
+    int failures = 0;
+    failures += check(!tool_event && decoder.take_tool_calls().empty(),
+                      "ordinary JSON text produces no tool call");
+    failures += check(content == text, "ordinary JSON text passes through unchanged");
+    return failures;
+}
+
+int test_answer_array_without_tools_stays_content() {
+    ninfer::qwen_frontend::ToolCallOutputDecoder decoder(ninfer::ToolCallOutputContract{});
+    const std::string text = answer_array_text();
+    auto events = decoder.feed(text);
+    auto tail   = decoder.finish(ninfer::FinishReason::StopToken);
+    events.insert(events.end(), tail.begin(), tail.end());
+    std::string content;
+    bool tool_event = false;
+    for (const auto& event : events) {
+        if (const auto* delta = std::get_if<ninfer::OutputDelta>(&event)) { content += delta->text; }
+        else { tool_event = true; }
+    }
+    int failures = 0;
+    failures += check(!tool_event && decoder.take_tool_calls().empty(),
+                      "no declared tools: answer array stays content");
+    failures += check(content == text, "no declared tools: all bytes pass through");
+    return failures;
+}
+
+int test_answer_array_raw_stays_content() {
+    ninfer::qwen_frontend::ToolCallOutputDecoder decoder(make_answer_array_contract(), /*raw=*/true);
+    const std::string text = answer_array_text();
+    auto events = decoder.feed(text);
+    auto tail   = decoder.finish(ninfer::FinishReason::StopToken);
+    events.insert(events.end(), tail.begin(), tail.end());
+    std::string content;
+    bool tool_event = false;
+    for (const auto& event : events) {
+        if (const auto* delta = std::get_if<ninfer::OutputDelta>(&event)) { content += delta->text; }
+        else { tool_event = true; }
+    }
+    int failures = 0;
+    failures += check(!tool_event && decoder.take_tool_calls().empty(),
+                      "raw=true: answer array constructs no tool calls");
+    failures += check(content == text, "raw=true: all bytes pass through");
+    return failures;
+}
+
 } // namespace
 
 int main() {
@@ -573,6 +709,10 @@ int main() {
     failures += test_core_decoder_non_strict_keeps_upstream_basic_semantics();
     failures += test_core_decoder_non_strict_parses_json_literal_types();
     failures += test_core_decoder_duplicate_parameter_never_complete();
+    failures += test_answer_array_produces_structured_calls();
+    failures += test_answer_array_ordinary_json_text_stays_content();
+    failures += test_answer_array_without_tools_stays_content();
+    failures += test_answer_array_raw_stays_content();
     if (failures == 0) { std::cout << "ok\n"; }
     return failures == 0 ? 0 : 1;
 }

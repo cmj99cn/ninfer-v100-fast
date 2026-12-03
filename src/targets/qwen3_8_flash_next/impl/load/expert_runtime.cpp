@@ -1102,7 +1102,7 @@ void ExpertRuntime::routed_launch(std::uint32_t layer, const Tensor& x,
     }
     note_tier_routes(layer, host_ids_.data(), host_ids_.size(), true);
     if (!frozen_ && any_missing) { note_tier_admission(layer, needed); }
-    if (frozen_ || !any_missing) {
+    if (!any_missing) {
         cache_.record_resident_lookups(static_cast<std::uint64_t>(needed.size()));
     } else {
         if (needed.size() > cache_.slots()) {
@@ -1146,7 +1146,6 @@ void ExpertRuntime::routed_launch(std::uint32_t layer, const Tensor& x,
 
 void ExpertRuntime::routed_finish(cudaStream_t stream) {
     if (!pending_.active) { return; }
-    if (frozen_) { pending_.active = false; return; }
     const ScopedDevice scope(device_);
     const std::uint32_t layer = pending_.layer;
     const Tensor& x = pending_.x;

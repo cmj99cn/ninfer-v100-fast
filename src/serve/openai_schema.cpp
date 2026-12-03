@@ -336,10 +336,14 @@ void parse_tools(const Json& body, GenerationRequest& out) {
             }
             tool.strict = fn.at("strict").get<bool>();
         }
-        // Do not inject a default `strict` key into the prompt payload: it is not part
-        // of the client's tool schema and vLLM/HF render tools verbatim, so injecting it
-        // adds spurious tokens to the <tools> block.
-        tool.definition_json = normalized.dump();
+        Json function = Json{{"name", tool.name},
+                             {"parameters", Json::parse(tool.parameters_json)},
+                             {"strict", tool.strict}};
+        if (!tool.description.empty()) { function["description"] = tool.description; }
+        if (fn.contains("input_examples") && !fn.at("input_examples").is_null()) {
+            function["input_examples"] = fn.at("input_examples");
+        }
+        tool.definition_json = Json{{"type", "function"}, {"function", std::move(function)}}.dump();
         out.tools.push_back(std::move(tool));
     }
 }

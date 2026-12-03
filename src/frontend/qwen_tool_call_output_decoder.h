@@ -30,6 +30,8 @@
 
 namespace ninfer::qwen_frontend {
 
+struct QwenToolTextOutput;
+
 class ToolCallOutputDecoder {
 public:
     explicit ToolCallOutputDecoder(ninfer::ToolCallOutputContract contract = {}, bool raw = false);
@@ -54,6 +56,11 @@ public:
     [[nodiscard]] std::optional<std::string> error() const { return error_; }
 
 private:
+    // A BFCL answer plan arrives as a whole JSON array of Qwen tool-call strings. It is not XML and
+    // may contain literal `<tool_call>` text inside a JSON string, so a leading array must be
+    // resolved with the shared relaxed parser before the strict XML scanner sees it.
+    enum class LeadCheck { Proceed, Hold, Consumed };
+
     ninfer::ToolCallOutputContract contract_;
     bool raw_ = false;
     std::string pending_;      // unprocessed content
@@ -65,6 +72,7 @@ private:
     std::optional<std::string> error_;
     bool finished_ = false;
     std::uint32_t completed_calls_ = 0;
+    bool leading_checked_ = false;
 
     bool tool_enabled() const noexcept;
     bool name_allowed(const std::string& name) const noexcept;
@@ -72,6 +80,10 @@ private:
     void emit_call(std::vector<ninfer::OutputEvent>& out, const std::string& inside);
     void close_incomplete(std::vector<ninfer::OutputEvent>& out, const std::string& name,
                           const std::string& args_prefix);
+    LeadCheck check_leading_answer_array(std::vector<ninfer::OutputEvent>& out);
+    void emit_answer_calls(std::vector<ninfer::OutputEvent>& out,
+                           const QwenToolTextOutput& parsed);
+    void scan_pending(std::vector<ninfer::OutputEvent>& out);
 };
 
 } // namespace ninfer::qwen_frontend

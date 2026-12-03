@@ -17,6 +17,7 @@ using ::ninfer::PrefixReuseHint;
 using ::ninfer::ResolvedSamplingParameters;
 using ::ninfer::StopPolicy;
 using ::ninfer::StopString;
+using ::ninfer::ThinkingControlOptions;
 using ::ninfer::TokenId;
 
 // Engine has already selected the registered model/mode preset, applied every explicit override,
@@ -26,6 +27,7 @@ struct ResolvedExecutionOptions {
     std::uint32_t requested_output_tokens = 0;
     bool allow_prefix_reuse               = true;
     PrefixReuseHint prefix_reuse_hint;
+    ThinkingControlOptions thinking;
 };
 
 struct ResolvedRequestOptions {
@@ -37,9 +39,15 @@ struct ResolvedRequestOptions {
     ninfer::OutputConstraint constraint;
 };
 
+enum class ContinuationAction : std::uint8_t {
+    Decode,
+    ApplyTargetControl,
+};
+
 struct OutputDecision {
-    std::uint32_t accepted_tokens = 0;
-    FinishReason finish_reason    = FinishReason::None;
+    std::uint32_t accepted_tokens   = 0;
+    FinishReason finish_reason      = FinishReason::None;
+    ContinuationAction continuation = ContinuationAction::Decode;
 
     [[nodiscard]] bool finished() const noexcept { return finish_reason != FinishReason::None; }
 };
@@ -95,6 +103,12 @@ struct BatchedGeneratedRound {
     std::span<const TokenId> tokens;
     std::span<const std::int32_t> row_counts;
     std::uint32_t row_stride = 1;
+};
+
+// Result of feeding a forced control span into the model: one next model-origin token per lane,
+// aligned with the forced span's lane order.
+struct ForcedControlResult {
+    std::vector<TokenId> next_tokens;
 };
 
 struct PrefillStepResult {

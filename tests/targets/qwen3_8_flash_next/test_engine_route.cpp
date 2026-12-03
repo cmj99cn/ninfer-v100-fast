@@ -7,6 +7,8 @@
 #include <array>
 #include <cstdint>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <limits>
 #include <stdexcept>
@@ -148,6 +150,45 @@ void check_engine_route(const char* path) {
               << " decode-s " << result.timings.decode_seconds << '\n';
 }
 
+void check_engine_route_frozen_profile_miss(const char* path) {
+    const auto profile = std::filesystem::temp_directory_path() /
+                         "ninfer_flash_next_frozen_profile.txt";
+    {
+        std::ofstream out(profile);
+        out << "0 0 1\n";
+    }
+
+    try {
+        EngineOptions options       = engine_options(path, 0);
+        options.expert_cache_profile = profile;
+        Engine engine(options);
+
+        auto prompt = engine.prepare_tokens(std::vector<TokenId>(kPrompt.begin(), kPrompt.end()));
+        RequestOptions request;
+        request.execution.sampling.temperature    = 0.0F;
+        request.execution.requested_output_tokens = kDirectPathTokens.size();
+        request.stop.include_model_defaults       = false;
+        const GenerationResult result = engine.generate(std::move(prompt), std::move(request));
+
+        require(result.generated_token_ids.size() == kDirectPathTokens.size(),
+                "the frozen-profile Engine returned an unexpected number of tokens");
+        for (std::size_t index = 0; index < kDirectPathTokens.size(); ++index) {
+            require(result.generated_token_ids[index] == kDirectPathTokens[index],
+                    "the frozen-profile Engine token at position " + std::to_string(index) +
+                        " is " + std::to_string(result.generated_token_ids[index]) +
+                        " instead of " + std::to_string(kDirectPathTokens[index]));
+        }
+
+        std::cout << "flash-next frozen-profile route: tokens";
+        for (const TokenId token : result.generated_token_ids) { std::cout << ' ' << token; }
+        std::cout << '\n';
+    } catch (...) {
+        std::filesystem::remove(profile);
+        throw;
+    }
+    std::filesystem::remove(profile);
+}
+
 } // namespace
 
 int main() {
@@ -172,6 +213,7 @@ int main() {
     try {
         check_concurrency_limit(path);
         check_engine_route(path);
+        check_engine_route_frozen_profile_miss(path);
         check_over_budget_cache(path);
     } catch (const std::exception& error) {
         std::cerr << "FAIL: " << error.what() << '\n';

@@ -9,6 +9,7 @@
 #include "ninfer/ops/allreduce.h"
 #include "ninfer/ops/ple.h"
 #include "ninfer/ops/qsa.h"
+#include "ninfer/ops/sampling.h"
 #include "runtime/contract/types.h"
 #include "targets/qwen4_exp/impl/runtime/instance.h"
 
@@ -266,8 +267,14 @@ public:
               const std::array<WorkspaceArena*, kMaximumDevices>& workspaces,
               ExecutionContext& execution, const ops::CollectiveComms& comms);
 
-    TokenId prefill(std::span<const TokenId> tokens, const runtime::GrammarMask& grammar_mask = {});
-    TokenId decode(TokenId token, const runtime::GrammarMask& grammar_mask = {});
+    // `sampling` is an optional device-resident SamplingConfig for the ordinary (non-speculative,
+    // unconstrained) route. Null keeps the historical greedy argmax. Speculative verify spans and
+    // grammar-constrained rounds never pass it.
+    TokenId prefill(std::span<const TokenId> tokens,
+                    const ops::SamplingConfig* sampling = nullptr,
+                    const runtime::GrammarMask& grammar_mask = {});
+    TokenId decode(TokenId token, const ops::SamplingConfig* sampling = nullptr,
+                   const runtime::GrammarMask& grammar_mask = {});
     std::vector<TokenId> decode_span(std::span<const TokenId> tokens);
 
     void set_residual_sink(int rank, void* data, std::size_t bytes) noexcept;
@@ -312,6 +319,8 @@ public:
 
 private:
     TokenId forward(std::span<const TokenId> tokens,
+                    const ops::SamplingConfig* sampling,
+                    std::int32_t sampling_purpose,
                     std::span<std::int32_t> winner_out = {},
                     const runtime::GrammarMask& grammar_mask = {});
 

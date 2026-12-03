@@ -10,6 +10,7 @@
 #include "targets/qwen4_exp/impl/runtime/layouts.h"
 #include "core/arena.h"
 #include "targets/qwen4_exp/impl/runtime/program.h"
+#include "targets/qwen4_exp/impl/runtime/sampling_state_impl.h"
 #include "targets/qwen4_exp/impl/runtime/text_context.h"
 #include "targets/qwen3_8_flash_next/impl/mtp_draft.h"
 #include "targets/qwen3_8_flash_next/impl/dflash2_draft.h"
@@ -189,6 +190,10 @@ ProgramImplCore::ProgramImplCore(const std::array<const ModelView*, kMaximumDevi
         workspace_ptrs_[slot]  = work_arenas_[slot].get();
     }
     comms_ = std::make_unique<ops::CollectiveComms>(execution_);
+    {
+        const ScopedDevice scope(execution_.dev[0]->device);
+        sampling_state_ = std::make_unique<DeviceSamplingState>(TextConfig::vocab);
+    }
     trunk_ = std::make_unique<TextTrunk>(view_ptrs_, state_ptrs_, activation_ptrs_,
                                          workspace_ptrs_, execution_, *comms_);
     if (mtp_enabled) {
@@ -733,11 +738,12 @@ bool ProgramImplCore::restore_prefix(std::uint32_t lane, const PreparedPromptDat
 }
 
 void ProgramImplCore::prefill_chunk(LaneState& state, std::uint32_t begin, std::uint32_t count,
+                                    const ops::SamplingConfig* sampling,
                                     runtime::GrammarMask grammar_mask) {
     const std::span<const TokenId> chunk{state.context.prompt_tokens.data() + begin, count};
     const std::uint32_t base = states_[0]->next_position();
     last_stage_capture() = &logits_capture_;
-    const TokenId sampled = trunk_->prefill(chunk, grammar_mask);
+    const TokenId sampled = trunk_->prefill(chunk, sampling, grammar_mask);
     if (begin + count == state.context.prompt_tokens.size()) {
         state.context.next_input = sampled;
     }
@@ -746,6 +752,28 @@ void ProgramImplCore::prefill_chunk(LaneState& state, std::uint32_t begin, std::
             count, ninfer::targets::qwen3_8_flash_next::detail::DFlash2Geometry::window);
         dflash2_capture_committed(base + count - captured, static_cast<std::int32_t>(captured));
     }
+}
+
+void ProgramImplCore::reset_sampling_state() {
+    const ScopedDevice scope(execution_.dev[0]->device);
+    sampling_state_->reset(states_[0]->stream());
+}
+
+namespace {
+
+[[nodiscard]] inline bool sampling_needs_sample(const ops::SamplingConfig& config) noexcept {
+    // sample() consumes BF16 logits, and its contract treats temperature <= 0 as a penalty-free
+    // argmax. A greedy row therefore stays on the FP16 argmax path so it is bit-identical to the
+    // speculative verify span and to the pre-sampling behavior; penalties only act when sampling.
+    return config.temperature > 0.0f;
+}
+
+} // namespace
+
+const ops::SamplingConfig*
+ProgramImplCore::publish_sampling(const ops::SamplingConfig& config) {
+    const ScopedDevice scope(execution_.dev[0]->device);
+    return sampling_state_->publish(config, states_[0]->stream());
 }
 
 RequestBasePlan ProgramImplCore::plan_request_base(const PreparedPrompt& prompt,
@@ -893,6 +921,9 @@ runtime::PrefillStepResult ProgramImplCore::start_prefill_lane(std::uint32_t lan
     for (int rank = 0; rank < execution_.tp; ++rank) {
         states_[static_cast<std::size_t>(rank)]->reset();
     }
+    reset_sampling_state();
+    const ops::SamplingConfig* request_sampling =
+        sampling_needs_sample(plan.impl_->sampling) ? publish_sampling(plan.impl_->sampling) : nullptr;
     if (graph_ != nullptr && !graph_->ready() && !grammar_mask.active() &&
         graph_warm_steps_ >= kGraphCaptureWarmSteps) {
         for (int rank = 0; rank < execution_.tp; ++rank) {
@@ -905,7 +936,8 @@ runtime::PrefillStepResult ProgramImplCore::start_prefill_lane(std::uint32_t lan
         }
         const TokenId capture_token = static_cast<TokenId>(data.token_ids.front());
         try {
-            graph_->capture(capture_token, [&] { trunk_->decode(capture_token); });
+            graph_->capture(capture_token,
+                            [&] { trunk_->decode(capture_token, request_sampling); });
         } catch (const std::exception&) {
             graph_.reset();
         }
@@ -925,9 +957,12 @@ runtime::PrefillStepResult ProgramImplCore::start_prefill_lane(std::uint32_t lan
                                          static_cast<std::uint32_t>(tokens.size()) - base);
     const auto prefill_start = std::chrono::steady_clock::now();
     const std::uint32_t prefill_base = states_[0]->next_position();
+    const bool final_chunk =
+        base + chunk == static_cast<std::uint32_t>(tokens.size());
     last_stage_capture() = &logits_capture_;
-    const TokenId sampled =
-        trunk_->prefill(std::span<const TokenId>{tokens.data() + base, chunk}, grammar_mask);
+    const TokenId sampled = trunk_->prefill(
+        std::span<const TokenId>{tokens.data() + base, chunk},
+        final_chunk ? request_sampling : nullptr, grammar_mask);
     const double prefill_seconds =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - prefill_start).count();
     if (dflash2_drafter_ != nullptr) {
@@ -985,8 +1020,15 @@ runtime::PrefillStepResult ProgramImplCore::advance_prefill_lane(std::uint32_t l
     const std::uint32_t remaining =
         static_cast<std::uint32_t>(state.context.prompt_tokens.size()) - state.context.processed_prompt_tokens;
     const std::uint32_t chunk = std::min(plan_->prefill_chunk, remaining);
+    const bool final_chunk =
+        state.context.processed_prompt_tokens + chunk ==
+        static_cast<std::uint32_t>(state.context.prompt_tokens.size());
+    const ops::SamplingConfig* sampling =
+        (final_chunk && sampling_needs_sample(state.sampling)) ? publish_sampling(state.sampling)
+                                                               : nullptr;
     const auto prefill_start = std::chrono::steady_clock::now();
-    prefill_chunk(state, state.context.processed_prompt_tokens, chunk, std::move(grammar_mask));
+    prefill_chunk(state, state.context.processed_prompt_tokens, chunk, sampling,
+                  std::move(grammar_mask));
     state.timings.prefill_seconds +=
         std::chrono::duration<double>(std::chrono::steady_clock::now() - prefill_start).count();
     state.context.processed_prompt_tokens += chunk;
@@ -1221,11 +1263,22 @@ runtime::BatchedGeneratedRound ProgramImplCore::decode_batch(
         const runtime::GrammarMask& grammar_mask =
             grammar_masks.empty() ? empty_mask : grammar_masks[index];
         const bool grammar_constrained = grammar_mask.active();
+        // The ordinary route (no grammar, no speculative backend) samples with the request's
+        // device SamplingConfig; speculative verify spans and grammar rounds keep argmax. Pure
+        // greedy (temperature <= 0 with no penalties) also stays on the FP16 argmax path so it is
+        // bit-identical to verify and to the pre-sampling behavior; ops::sample (BF16) is only used
+        // for genuine sampling/penalties, avoiding an FP16->BF16 cast that can flip near ties.
+        const bool ordinary_route = !grammar_constrained && dflash2_drafter_ == nullptr &&
+                                    mtp_draft_ == nullptr;
+        const ops::SamplingConfig* ordinary_sampling =
+            (ordinary_route && sampling_needs_sample(state.sampling))
+                ? publish_sampling(state.sampling)
+                : nullptr;
         const auto decode_start  = std::chrono::steady_clock::now();
         const std::size_t tokens_before = round_tokens_.size();
         TokenId token = 0;
         if (grammar_constrained) {
-            token = trunk_->decode(state.context.next_input, grammar_mask);
+            token = trunk_->decode(state.context.next_input, nullptr, grammar_mask);
             state.last_round_token     = token;
             state.has_last_round_token = true;
             round_tokens_.push_back(token);
@@ -1305,7 +1358,7 @@ runtime::BatchedGeneratedRound ProgramImplCore::decode_batch(
         } else if (graph_ != nullptr && !graph_->ready()) {
             ++graph_warm_steps_;
             last_stage_capture() = &logits_capture_;
-            token = trunk_->decode(state.context.next_input);
+            token = trunk_->decode(state.context.next_input, ordinary_sampling);
             state.last_round_token     = token;
             state.has_last_round_token = true;
             round_tokens_.push_back(token);
@@ -1321,7 +1374,7 @@ runtime::BatchedGeneratedRound ProgramImplCore::decode_batch(
             round_tokens_.push_back(token);
         } else {
             last_stage_capture() = &logits_capture_;
-            token = trunk_->decode(state.context.next_input);
+            token = trunk_->decode(state.context.next_input, ordinary_sampling);
             state.last_round_token     = token;
             state.has_last_round_token = true;
             round_tokens_.push_back(token);
@@ -1352,6 +1405,65 @@ runtime::BatchedGeneratedRound ProgramImplCore::decode_batch(
     return round;
 }
 
+runtime::ForcedControlResult
+ProgramImplCore::forced_control_batch(std::span<const std::uint32_t> lanes,
+                                      std::span<const TokenId> row_major_tokens,
+                                      std::uint32_t row_stride) {
+    if (lanes.empty() || row_stride == 0 ||
+        row_major_tokens.size() != static_cast<std::size_t>(row_stride) * lanes.size()) {
+        throw std::invalid_argument("qwen4_exp forced control membership is invalid");
+    }
+    if (dflash2_drafter_ != nullptr || mtp_draft_ != nullptr) {
+        throw std::logic_error(
+            "qwen4_exp forced thinking control requires the non-speculative text route");
+    }
+
+    runtime::ForcedControlResult result;
+    result.next_tokens.resize(lanes.size());
+    for (std::size_t row = 0; row < lanes.size(); ++row) {
+        const std::uint32_t lane = lanes[row];
+        if (lane >= plan_->max_concurrency) {
+            throw std::invalid_argument(
+                "qwen4_exp forced control lane is outside the finalized concurrency");
+        }
+        LaneState& state = lanes_[lane];
+        if (!state.active || !state.context.decode_ready) {
+            throw std::logic_error("qwen4_exp forced control lane is not decode-ready");
+        }
+        const std::span<const TokenId> control =
+            row_major_tokens.subspan(row * row_stride, row_stride);
+        for (const TokenId token : control) {
+            if (token < 0 || token >= static_cast<TokenId>(TextConfig::vocab)) {
+                throw std::invalid_argument(
+                    "qwen4_exp forced control token is outside the vocabulary");
+            }
+        }
+
+        std::vector<TokenId> feed;
+        feed.reserve(static_cast<std::size_t>(row_stride) + 1U);
+        feed.push_back(state.context.next_input);
+        feed.insert(feed.end(), control.begin(), control.end());
+
+        const auto started = std::chrono::steady_clock::now();
+        const ops::SamplingConfig* sampling =
+            sampling_needs_sample(state.sampling) ? publish_sampling(state.sampling) : nullptr;
+        last_stage_capture() = &logits_capture_;
+        // The last control token is the decoded position that samples the continuation, exactly as
+        // an ordinary decode round; the prefix before it only advances the model state.
+        if (feed.size() > 1) {
+            trunk_->prefill(std::span<const TokenId>{feed.data(), feed.size() - 1}, nullptr);
+        }
+        const TokenId next = trunk_->decode(feed.back(), sampling);
+        state.last_round_token     = next;
+        state.has_last_round_token = true;
+        state.context.next_input   = next;
+        state.timings.decode_seconds +=
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+        result.next_tokens[row] = next;
+    }
+    return result;
+}
+
 runtime::MixedBatchResult
 ProgramImplCore::decode_mixed_batch(std::span<const std::uint32_t> lanes,
                                     std::span<const runtime::RoundBudget> budgets,
@@ -1359,7 +1471,7 @@ ProgramImplCore::decode_mixed_batch(std::span<const std::uint32_t> lanes,
                                     std::span<const runtime::GrammarMask> grammar_masks) {
     // The per-lane grammar masks are part of the contract. On a mixed unit a grammar-constrained
     // lane's token must come from masked argmax before sampling, exactly as `decode_batch` routes
-    // grammar lanes through `TextTrunk::decode(token, grammar_mask)`; inactive masks are
+    // grammar lanes through `TextTrunk::decode(token, nullptr, grammar_mask)`; inactive masks are
     // unconstrained. This target never plans a mixed frame (`supports_mixed_unit()` is false and
     // `mixed_owner_eligible()` is false, serving one active lane), so this path is not reachable
     // through `ConcurrentExecutor`; we still validate and reject rather than silently drop masks.

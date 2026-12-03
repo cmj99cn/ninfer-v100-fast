@@ -200,6 +200,108 @@ int run_output_semantics(const q4::Frontend& frontend) {
     return failures;
 }
 
+std::string channel_text(const q4::PublishedOutput& output, ninfer::OutputChannel channel) {
+    std::string text;
+    for (const ninfer::OutputEvent& event : output) {
+        if (const auto* delta = std::get_if<ninfer::OutputDelta>(&event);
+            delta != nullptr && delta->channel == channel) {
+            text += delta->text;
+        }
+    }
+    return text;
+}
+
+q4::PreparedPrompt thinking_prompt(const q4::Frontend& frontend) {
+    ninfer::PromptInput input;
+    ninfer::ChatMessage user;
+    user.role = ninfer::ChatRole::User;
+    user.parts.push_back(
+        ninfer::MessagePart{.kind = ninfer::MessagePartKind::Text, .text = "hello"});
+    input.messages.push_back(std::move(user));
+    input.options.enable_thinking = true;
+    return frontend.prepare(std::move(input));
+}
+
+// Thinking budget contract: model-origin reasoning is published normally until the cap, then a
+// tokenizer-derived control suffix closes reasoning atomically; the next model token is content.
+int test_thinking_budget_control(const q4::Frontend& frontend,
+                                 const q4::FrontendResources& resources) {
+    int failures = 0;
+    const ninfer::qwen_frontend::Tokenizer tokenizer(
+        ninfer::qwen_frontend::TokenizerResources{resources.tokenizer_json,
+                                                  resources.tokenizer_config_json,
+                                                  resources.generation_config_json});
+    const std::vector<int> raw = tokenizer.encode("The quick brown fox jumps over the lazy dog");
+    if (raw.size() < 3) { throw std::runtime_error("thinking fixture tokenization too short"); }
+    const std::vector<int> answer_raw = tokenizer.encode("answer");
+    if (answer_raw.empty()) { throw std::runtime_error("answer tokenization empty"); }
+
+    auto prompt  = thinking_prompt(frontend);
+    auto session = frontend.make_output_session(
+        prompt, {}, {}, {}, {}, ninfer::ThinkingControlOptions{.budget = 2});
+    failures += check(session.model_token_budget_remaining(20) == 2,
+                      "thinking budget did not clamp the model round license");
+
+    const ninfer::TokenId first[] = {static_cast<ninfer::TokenId>(raw[0])};
+    auto decision = session.preview(first, 200, ninfer::FinishReason::OutputLimit);
+    failures += check(decision.accepted_tokens == 1 && !decision.finished() &&
+                          decision.continuation == ninfer::runtime::ContinuationAction::Decode,
+                      "thinking budget fired before the budget was reached");
+    (void)session.commit_preview();
+    failures += check(session.reasoning_tokens() == 1 && session.pending_control_tokens().empty(),
+                      "pre-budget reasoning token did not remain ordinary reasoning");
+
+    const ninfer::TokenId second[] = {static_cast<ninfer::TokenId>(raw[1])};
+    decision = session.preview(second, 199, ninfer::FinishReason::OutputLimit);
+    failures += check(
+        decision.accepted_tokens == 1 && !decision.finished() &&
+            decision.continuation == ninfer::runtime::ContinuationAction::ApplyTargetControl,
+        "thinking boundary did not request target control");
+    const auto reasoning_output = session.commit_preview();
+    failures += check(!channel_text(reasoning_output, ninfer::OutputChannel::Reasoning).empty() &&
+                          channel_text(reasoning_output, ninfer::OutputChannel::Content).empty(),
+                      "model reasoning was not published on the reasoning channel");
+
+    const std::span<const ninfer::TokenId> pending = session.pending_control_tokens();
+    failures += check(pending.size() > 1,
+                      "thinking boundary did not expose a multi-token canonical control span");
+    const std::vector<ninfer::TokenId> control(pending.begin(), pending.end());
+    bool insufficient_rejected = false;
+    try {
+        session.validate_generation_capacity(static_cast<std::uint32_t>(2 + control.size()));
+    } catch (const std::invalid_argument&) { insufficient_rejected = true; }
+    failures += check(insufficient_rejected,
+                      "planning accepted a capacity that cannot fit control plus one token");
+    session.validate_generation_capacity(static_cast<std::uint32_t>(3 + control.size()));
+
+    const auto control_decision = session.preview_control(control, 198);
+    failures += check(control_decision.accepted_tokens == control.size() &&
+                          !control_decision.finished(),
+                      "canonical thinking control was not accepted atomically");
+    const auto control_output = session.commit_preview();
+    failures += check(!channel_text(control_output, ninfer::OutputChannel::Reasoning).empty() &&
+                          channel_text(control_output, ninfer::OutputChannel::Content).empty(),
+                      "thinking control was published to the content channel");
+    const ninfer::ThinkingBudgetStats stats = session.thinking_stats();
+    failures += check(stats.configured_budget == 2 && stats.model_thinking_tokens == 2 &&
+                          stats.injected_tokens == control.size() && stats.applied &&
+                          session.pending_control_tokens().empty(),
+                      "thinking control accounting is incorrect");
+
+    const ninfer::TokenId next[] = {static_cast<ninfer::TokenId>(answer_raw.front())};
+    decision = session.preview(next, 198 - static_cast<std::uint32_t>(control.size()),
+                              ninfer::FinishReason::OutputLimit);
+    failures += check(decision.accepted_tokens == 1 && !decision.finished(),
+                      "post-control model token was not a normal preview");
+    const auto content_output = session.commit_preview();
+    failures += check(!channel_text(content_output, ninfer::OutputChannel::Content).empty(),
+                      "post-control model token did not enter the content channel");
+    failures += check(session.thinking_stats().model_thinking_tokens == 2 &&
+                          session.thinking_stats().injected_tokens == control.size(),
+                      "post-control token changed the thinking token accounting");
+    return failures;
+}
+
 // 任务 1：核心输出契约。构造 get_weather(city) 工具，喂入规范 Qwen tool_call，
 // 断言结构化 OutputEvent + GeneratedToolCall + 事务性 commit/discard。
 int test_qwen4exp_core_emits_structured_tool_output_and_transactional_discard(
@@ -583,6 +685,7 @@ int main() {
         const auto fixture = OJson::parse(read_file(fixture_path));
         int failures = run_cases(frontend, fixture);
         failures += run_output_semantics(frontend);
+        failures += test_thinking_budget_control(frontend, resources);
         failures += test_qwen4exp_core_emits_structured_tool_output_and_transactional_discard(frontend, resources);
         failures += test_qwen4exp_non_strict_arguments_keep_json_types(frontend, resources);
         failures += test_qwen4exp_raw_malformed_tool_output_is_not_complete_executable(frontend, resources);

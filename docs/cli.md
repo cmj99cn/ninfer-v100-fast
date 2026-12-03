@@ -214,6 +214,9 @@ rejected by `ninfer`.
 | `--frequency-penalty F` | frequency-penalty override | registered model/mode default (`0`) |
 | `--seed N` | sampling seed | `0` |
 
+Pure greedy rows (`--greedy`, or a resolved temperature of `0`) use the exact FP16 argmax path; the
+device sampling op, penalties, and the RNG act only when the resolved temperature is positive.
+
 When a sampling flag is omitted, Engine selects the official general-task preset registered for
 the loaded model and the rendered prompt mode. The current presets are:
 

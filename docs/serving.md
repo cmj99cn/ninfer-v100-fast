@@ -216,7 +216,9 @@ The endpoint supports:
 - `system`, `developer`, `user`, `assistant`, and `tool` history;
 - string content and ordered text, `image_url`, and `video_url` parts;
 - `max_completion_tokens` and the legacy `max_tokens` spelling;
-- `temperature`, `top_p`, `top_k`, presence/frequency penalties, and a nonnegative `seed`;
+- `temperature`, `top_p`, `top_k`, presence/frequency penalties, and a nonnegative `seed` (pure
+  greedy rows, a temperature of `0`, use the exact FP16 argmax path; penalties and the RNG act only
+  when the temperature is positive);
 - one stop string or an array of stop strings;
 - non-streaming responses and server-sent event streams;
 - `stream_options.include_usage`;
@@ -258,6 +260,14 @@ spellings; when both spellings of one option are present they must agree, and an
 is rejected with `chat_template_option_not_supported`. This lets clients that pass
 `chat_template_kwargs.enable_thinking` (the llama.cpp-compatible spelling) control the thinking
 switch directly.
+
+`--thinking-budget N` bounds model-origin thinking tokens per request. When the cap is reached the
+server stops sampling, injects the checkpoint tokenizer's canonical `</think>` control suffix before
+the next decode, and continues normally on the content channel. Injected control tokens consume the
+request's output-token budget but not the thinking budget. This first implementation is limited to
+the non-speculative (`--spec none`) Qwen3.8-Flash-Next text route; DFlash/MTP are rejected at
+startup, tool/grammar-constrained requests do not enable the cap, and there is no per-request
+override yet.
 
 Streaming begins with an assistant-role chunk, sends separate reasoning and content deltas, then a
 finish-reason chunk and `[DONE]`. When `stream_options.include_usage` is true, a final empty
@@ -664,6 +674,7 @@ curl http://127.0.0.1:8080/v1/models \
 | `--prefix-cache` | enable the hybrid content-addressed prefix cache (block-granular KV reuse plus GDN state snapshots; device tier, optionally backed by pinned host RAM) | off |
 | `--host-cache-mib N` | pinned host RAM for the prefix-cache pool; only used with `--prefix-cache`; `0` is device-only | `0` |
 | `--no-thinking` | disable thinking by default | thinking on |
+| `--thinking-budget N` | cap model-origin thinking tokens; on reaching the cap the server injects the tokenizer-derived thinking close and continues on the content channel. Requires `--spec none`; tool/grammar-constrained requests ignore it | unset |
 | `--preserve-thinking` | preserve closed-turn assistant reasoning by default | off |
 | `--chat-template-kwargs JSON` | default chat-template options as a JSON object; supported keys are `preserve_thinking` (bool), `enable_thinking` (bool), and `reasoning_effort` (`none`\|`minimal`\|`low`\|`medium`\|`high`\|`xhigh`\|`max`, folded onto `low`\|`medium`\|`xhigh` like the request field); it overrides `--no-thinking`/`--preserve-thinking` for the keys it names, and requests can still override each field; a default effort combined with disabled thinking is a startup error | unset |
 | `--cors` | permissive browser CORS headers | off |

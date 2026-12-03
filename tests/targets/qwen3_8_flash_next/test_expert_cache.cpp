@@ -440,6 +440,34 @@ void test_profile_seeds_the_fill_order(const char* path, const std::filesystem::
     require(expert.find(12, 201) == slot, "the loaded pair is not in the slot load returned");
 }
 
+void test_frozen_profile_admits_demand_miss(const char* path,
+                                             const std::filesystem::path& profile) {
+    cache::ExpertCacheOptions options;
+    options.capacity_bytes = 3 * cache::kPairBytes;
+    options.profile = profile;
+    cache::HostPairSource source(path, cache::kPairBytes);
+    cache::ExpertCache expert(options, cache::kPairBytes, 3 * cache::kPairBytes, source);
+
+    require(expert.stats().residency == 1, "the frozen profile seeded " +
+        std::to_string(expert.stats().residency) + " slots instead of one");
+    expert.freeze();
+
+    const auto slot = expert.load(12, 201);
+    require(slot < expert.slots(), "a demand load under a frozen profile returned slot " +
+        std::to_string(slot));
+    require(expert.resident_slot(12, 201) >= 0,
+            "a demand load under a frozen profile did not make the pair resident");
+
+    bool install_threw = false;
+    try {
+        (void)expert.install(12, 202);
+    } catch (const std::logic_error&) {
+        install_threw = true;
+    }
+    require(install_threw,
+            "a frozen profile let an active install through; only demand admission may bypass it");
+}
+
 void test_empty_profile(const char* path, const std::filesystem::path& profile) {
     cache::ExpertCacheOptions options;
     options.capacity_bytes = 3 * cache::kPairBytes;
@@ -661,6 +689,14 @@ int main(int argc, char** argv) {
             out << "12 200 512\n3 100 310\n40 7 90\n12 201 12\n";
         }
         test_profile_seeds_the_fill_order(artifact, profile);
+
+        const auto frozen_profile =
+            std::filesystem::temp_directory_path() / "ninfer_expert_cache_frozen_profile.txt";
+        {
+            std::ofstream out(frozen_profile);
+            out << "12 200 512\n";
+        }
+        test_frozen_profile_admits_demand_miss(artifact, frozen_profile);
 
         const auto empty_profile =
             std::filesystem::temp_directory_path() / "ninfer_expert_cache_empty_profile.txt";
