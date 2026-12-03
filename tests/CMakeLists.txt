@@ -516,6 +516,13 @@ ninfer_add_test(ninfer_qwen4_exp_prefix_consume_real_test
   LIBRARIES ninfer_engine)
 target_link_libraries(ninfer_qwen4_exp_prefix_consume_real_test PRIVATE CUDA::cudart)
 set_tests_properties(ninfer_qwen4_exp_prefix_consume_real_test PROPERTIES SKIP_RETURN_CODE 77)
+# Minimal-GPU: the QSA host-tier page cache moves only verbatim K/V bytes, keeps token-table
+# slots unique, protects pinned pages, and restores an evicted page byte-identically.
+ninfer_add_test(ninfer_qwen4_exp_kv_page_cache_test
+  SOURCES targets/qwen4_exp/test_kv_page_cache.cpp
+  LIBRARIES ninfer_core)
+target_link_libraries(ninfer_qwen4_exp_kv_page_cache_test PRIVATE CUDA::cudart)
+set_tests_properties(ninfer_qwen4_exp_kv_page_cache_test PROPERTIES SKIP_RETURN_CODE 77)
 ninfer_add_test(ninfer_qwen3_6_runtime_mechanisms_test
   SOURCES targets/qwen3_6/test_runtime_mechanisms.cpp
   LIBRARIES ninfer_engine ninfer_core)
