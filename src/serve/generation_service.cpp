@@ -254,6 +254,8 @@ ninfer::EngineOptions GenerationService::make_engine_options(const std::vector<i
     engine_options.yarn_factor              = options_.yarn_factor;
     engine_options.yarn_origin              = options_.yarn_origin;
     engine_options.kv_capacity              = options_.kv_capacity;
+    engine_options.kv_resident_tokens       = options_.kv_resident_tokens;
+    engine_options.kv_host_mib              = options_.kv_host_mib;
     engine_options.max_concurrency          = options_.max_concurrency;
     engine_options.max_pending_requests     = options_.max_pending_requests;
     engine_options.pending_timeout_ms       = options_.pending_timeout_ms;

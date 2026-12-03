@@ -62,6 +62,30 @@ std::size_t SequenceCapacityCurve::reservation_bytes(std::uint32_t main_page_gro
                        "sequence capacity reservation overflows size_t");
 }
 
+std::size_t
+SequenceCapacityCurve::resident_reservation_bytes(std::uint32_t resident_page_groups) const {
+    validate_curve(*this);
+    if (resident_page_groups == 0) {
+        throw std::invalid_argument("resident Main KV page count must be positive");
+    }
+    // The resident budget must be expressible from a uniform per-group cost so a resident extent
+    // below `minimum_main_page_groups` is still well defined. A zero-intercept curve has
+    // `minimum_device_reservation_bytes == minimum_main_page_groups * per_group`; a curve with a
+    // separate fixed component is not a device-extent curve and is rejected here.
+    if (minimum_device_reservation_bytes % minimum_main_page_groups != 0) {
+        throw std::invalid_argument(
+            "resident KV budgeting requires a zero-intercept capacity curve");
+    }
+    const std::size_t per_group = minimum_device_reservation_bytes / minimum_main_page_groups;
+    if (minimum_main_page_groups < maximum_main_page_groups &&
+        per_group != bytes_per_additional_main_page_group) {
+        throw std::invalid_argument(
+            "resident KV budgeting requires a uniform per-group capacity curve");
+    }
+    return checked_mul(resident_page_groups, per_group,
+                       "resident sequence capacity reservation overflows size_t");
+}
+
 std::uint32_t SequenceCapacityCurve::resolved_tokens(std::uint32_t main_page_groups) const {
     validate_curve(*this);
     if (main_page_groups < minimum_main_page_groups ||
@@ -77,7 +101,8 @@ std::uint32_t SequenceCapacityCurve::resolved_tokens(std::uint32_t main_page_gro
 
 KvCapacityResolution resolve_kv_capacity(const KvCapacityPolicy& policy,
                                          const SequenceCapacityCurve& curve,
-                                         std::size_t available_runtime_bytes) {
+                                         std::size_t available_runtime_bytes,
+                                         std::uint32_t resident_tokens) {
     validate_curve(curve);
 
     std::uint32_t pages         = curve.minimum_main_page_groups;
@@ -119,12 +144,31 @@ KvCapacityResolution resolve_kv_capacity(const KvCapacityPolicy& policy,
         throw std::invalid_argument("unknown KV capacity policy");
     }
 
-    const std::size_t reservation = curve.reservation_bytes(pages);
+    // Device-resident extent: `0` keeps it equal to the logical plan; otherwise it is the declared
+    // token budget rounded up to page groups and clamped to [1, logical pages]. A resident count
+    // below the curve's logical minimum is legal because it is only a device budget.
+    std::uint32_t resident_pages = pages;
+    if (resident_tokens != 0) {
+        const std::uint64_t requested =
+            1ULL + (static_cast<std::uint64_t>(resident_tokens) - 1ULL) / curve.main_page_tokens;
+        resident_pages = static_cast<std::uint32_t>(
+            std::clamp<std::uint64_t>(requested, 1ULL, pages));
+    }
+
+    // Logical and resident reservations coincide in the default path, preserving the exact bytes.
+    const std::size_t reservation =
+        resident_pages == pages ? curve.reservation_bytes(pages)
+                                : curve.resident_reservation_bytes(resident_pages);
     if (reservation > capacity_budget) {
         throw std::invalid_argument("requested Engine runtime reservation requires " +
                                     std::to_string(reservation) + " bytes, but only " +
                                     std::to_string(capacity_budget) +
                                     " bytes are available for runtime capacity");
+    }
+    const std::uint64_t resident_tokens64 =
+        static_cast<std::uint64_t>(resident_pages) * curve.main_page_tokens;
+    if (resident_tokens64 > std::numeric_limits<std::uint32_t>::max()) {
+        throw std::overflow_error("resident KV token capacity exceeds uint32");
     }
 
     return KvCapacityResolution{
@@ -132,6 +176,8 @@ KvCapacityResolution resolve_kv_capacity(const KvCapacityPolicy& policy,
         .main_page_groups                     = pages,
         .maximum_main_page_groups             = curve.maximum_main_page_groups,
         .resolved_tokens                      = curve.resolved_tokens(pages),
+        .resident_page_groups                 = resident_pages,
+        .resident_resolved_tokens             = static_cast<std::uint32_t>(resident_tokens64),
         .minimum_runtime_reservation_bytes    = curve.minimum_device_reservation_bytes,
         .bytes_per_additional_main_page_group = curve.bytes_per_additional_main_page_group,
         .runtime_reservation_bytes            = reservation,
@@ -143,7 +189,8 @@ KvCapacityResolution resolve_kv_capacity(const KvCapacityPolicy& policy,
 
 KvCapacityResolution
 resolve_kv_capacity_symmetric(const KvCapacityPolicy& policy, const SequenceCapacityCurve& curve,
-                              std::span<const std::size_t> available_runtime_bytes_per_device) {
+                              std::span<const std::size_t> available_runtime_bytes_per_device,
+                              std::uint32_t resident_tokens) {
     if (available_runtime_bytes_per_device.empty()) {
         throw std::invalid_argument(
             "KV capacity resolution requires at least one device budget");
@@ -154,7 +201,7 @@ resolve_kv_capacity_symmetric(const KvCapacityPolicy& policy, const SequenceCapa
     // against the bottleneck budget yields the correct per-device reservation for every device.
     const std::size_t bottleneck_bytes = *std::min_element(
         available_runtime_bytes_per_device.begin(), available_runtime_bytes_per_device.end());
-    return resolve_kv_capacity(policy, curve, bottleneck_bytes);
+    return resolve_kv_capacity(policy, curve, bottleneck_bytes, resident_tokens);
 }
 
 } // namespace ninfer::runtime

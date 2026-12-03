@@ -31,6 +31,16 @@ make_sequence_planner_impl(DeviceContext& device, const EngineOptions& options,
         throw std::invalid_argument(
             "qwen4_exp family serves one active request; EngineOptions.max_concurrency must be 1");
     }
+    // M2 decouples the device-resident KV extent from admitted capacity but does not yet activate
+    // host-tier paging, so the paths that would need to restore/evict through the host tier stay
+    // rejected until that plumbing lands.
+    if (options.kv_resident_tokens != 0 &&
+        (options.speculative.backend != SpeculativeBackend::None ||
+         options.prefix_cache.enabled)) {
+        throw std::invalid_argument(
+            "kv_resident_tokens requires speculative decoding and prefix caching to be disabled "
+            "until KV host-tier paging is activated");
+    }
 
     auto planner = std::make_unique<qwen4_exp::detail::SequencePlannerImpl<Variant>>();
     planner->inputs = SequencePlanningInputs{
@@ -62,12 +72,17 @@ make_sequence_planner_impl(DeviceContext& device, const EngineOptions& options,
 
 [[nodiscard]] std::unique_ptr<SequencePlanImpl>
 finalize_sequence_plan_impl(std::unique_ptr<qwen4_exp::detail::SequencePlannerImpl<Variant>> planner,
-                            std::uint32_t main_page_groups) {
+                            std::uint32_t main_page_groups, std::uint32_t resident_page_groups) {
     if (planner == nullptr) { throw std::logic_error("qwen4_exp sequence planner is empty"); }
     const runtime::SequenceCapacityCurve& curve = planner->curve;
     if (main_page_groups < curve.minimum_main_page_groups ||
         main_page_groups > curve.maximum_main_page_groups) {
         throw std::invalid_argument("qwen4_exp main page group count is outside the capacity curve");
+    }
+    if (resident_page_groups == 0) { resident_page_groups = main_page_groups; }
+    if (resident_page_groups > main_page_groups) {
+        throw std::invalid_argument(
+            "qwen4_exp resident page group count exceeds the logical capacity");
     }
 
     auto plan = std::make_unique<SequencePlanImpl>();
@@ -75,11 +90,15 @@ finalize_sequence_plan_impl(std::unique_ptr<qwen4_exp::detail::SequencePlannerIm
     plan->capacity        = curve.resolved_tokens(main_page_groups);
     plan->kv_capacity     = curve.resolved_tokens(main_page_groups);
     plan->main_page_groups = main_page_groups;
+    plan->resident_page_groups = resident_page_groups;
     plan->max_concurrency = planner->inputs.max_concurrency;
     plan->prefill_chunk   = planner->inputs.prefill_chunk;
     plan->device          = planner->inputs.device;
     plan->tp              = planner->inputs.tp;
-    plan->device_reservation_bytes = curve.reservation_bytes(main_page_groups);
+    plan->device_reservation_bytes =
+        resident_page_groups == main_page_groups
+            ? curve.reservation_bytes(main_page_groups)
+            : curve.resident_reservation_bytes(resident_page_groups);
     const WorkspaceRecipe recipe =
         text_workspace_recipe(planner->inputs.prefill_chunk, planner->inputs.max_concurrency);
     plan->workspace_capacity_bytes = recipe.lane_capacity_bytes;

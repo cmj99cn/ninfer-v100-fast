@@ -243,6 +243,86 @@ int main() {
         failures += check(rejected, "resolve_kv_capacity_symmetric accepted an empty device list");
     }
 
+    // -----------------------------------------------------------------------------------------
+    // 7. Device-resident extent decoupled from logical capacity (KV host-tier M2). A resident token
+    //    budget below the logical capacity shrinks only the device reservation; the admitted
+    //    capacity stays logical. The default (`resident_tokens == 0`) must stay byte-identical to
+    //    the historical logical extent.
+    // -----------------------------------------------------------------------------------------
+    {
+        const auto curve = make_tp2_curve(kBytesPerPageInt8Tp2, 16384);
+        const auto logical = ninfer::runtime::resolve_kv_capacity(
+            ninfer::KvCapacityPolicy::explicit_capacity(262144), curve, 64ULL * kGiB);
+        const auto defaulted = ninfer::runtime::resolve_kv_capacity(
+            ninfer::KvCapacityPolicy::explicit_capacity(262144), curve, 64ULL * kGiB, 0);
+        failures += check(defaulted.resident_page_groups == logical.main_page_groups &&
+                              defaulted.resident_resolved_tokens == logical.resolved_tokens &&
+                              defaulted.runtime_reservation_bytes == logical.runtime_reservation_bytes,
+                          "resident extent with kv_resident_tokens=0 diverged from the logical extent");
+
+        const auto resident = ninfer::runtime::resolve_kv_capacity(
+            ninfer::KvCapacityPolicy::explicit_capacity(262144), curve, 64ULL * kGiB, 65536);
+        failures += check(resident.main_page_groups == 4096 &&
+                              resident.resolved_tokens == 262144,
+                          "resident budget changed the logical admitted capacity");
+        failures += check(resident.resident_page_groups == 1024 &&
+                              resident.resident_resolved_tokens == 65536,
+                          "resident budget did not round to 1024 resident page groups");
+        failures += check(resident.runtime_reservation_bytes == 1ULL * kGiB,
+                          "resident 65536-token INT8 tp2 budget did not size to 1 GiB/device");
+
+        const auto clamped = ninfer::runtime::resolve_kv_capacity(
+            ninfer::KvCapacityPolicy::explicit_capacity(262144), curve, 64ULL * kGiB, 1048576);
+        failures += check(clamped.resident_page_groups == clamped.main_page_groups &&
+                              clamped.resident_resolved_tokens == clamped.resolved_tokens,
+                          "resident budget above the logical capacity was not clamped to logical");
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // 8. A resident extent below the curve's logical minimum reservation. The flash-next curve is
+    //    zero-intercept and uniform per group, so the resident helper can size a page count below
+    //    `minimum_main_page_groups`; the logical admission ceiling stays at 16 groups.
+    // -----------------------------------------------------------------------------------------
+    {
+        const ninfer::runtime::SequenceCapacityCurve curve{
+            .main_page_tokens                     = kPageTokens,
+            .minimum_main_page_groups             = 4,
+            .maximum_main_page_groups             = 16,
+            .minimum_device_reservation_bytes     = 4ULL * kBytesPerPageInt8Tp2,
+            .bytes_per_additional_main_page_group = kBytesPerPageInt8Tp2,
+        };
+        // Only 3 pages of device budget: the old logical reservation (16 pages) cannot fit, but the
+        // resident extent is 2 pages.
+        const auto resident = ninfer::runtime::resolve_kv_capacity(
+            ninfer::KvCapacityPolicy::explicit_capacity(1024), curve,
+            3ULL * kBytesPerPageInt8Tp2, 128);
+        failures += check(resident.main_page_groups == 16 && resident.resolved_tokens == 1024,
+                          "logical capacity changed when the resident extent was below its minimum");
+        failures += check(resident.resident_page_groups == 2 &&
+                              resident.resident_resolved_tokens == 128,
+                          "resident extent below the curve minimum was not page-rounded");
+        failures += check(resident.runtime_reservation_bytes == 2ULL * kBytesPerPageInt8Tp2,
+                          "resident reservation below the curve minimum did not use the per-group "
+                          "zero-intercept cost");
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // 9. resolve_kv_capacity_symmetric forwards the resident budget to the shared plan.
+    // -----------------------------------------------------------------------------------------
+    {
+        const auto curve = make_tp2_curve(kBytesPerPageInt8Tp2, 16384);
+        const std::array<std::size_t, 2> per_device_bytes{40ULL * kGiB, 20ULL * kGiB};
+        const auto resolution = ninfer::runtime::resolve_kv_capacity_symmetric(
+            ninfer::KvCapacityPolicy::explicit_capacity(262144), curve, per_device_bytes, 32768);
+        failures += check(resolution.main_page_groups == 4096 &&
+                              resolution.resident_page_groups == 512 &&
+                              resolution.resident_resolved_tokens == 32768,
+                          "symmetric resolution did not forward the resident extent");
+        failures += check(resolution.runtime_reservation_bytes ==
+                              512ULL * kBytesPerPageInt8Tp2,
+                          "symmetric resident reservation did not size to the resident extent");
+    }
+
     if (failures == 0) { std::cout << "ok\n"; }
     return failures == 0 ? 0 : 1;
 }

@@ -179,7 +179,8 @@ ProgramImplCore::ProgramImplCore(const std::array<const ModelView*, kMaximumDevi
         states_[slot] = std::make_unique<TextState>(
             *execution_.dev[slot], *models_[slot],
             std::max<std::uint32_t>(plan_->kv_capacity, plan_->capacity),
-            std::max<std::uint32_t>(plan_->prefill_chunk, 1), execution_.tp, rank, replay_width);
+            std::max<std::uint32_t>(plan_->prefill_chunk, 1), execution_.tp, rank, replay_width,
+            plan_->resident_page_groups);
         activation_arenas_[slot] =
             std::make_unique<WorkspaceArena>(std::max<std::size_t>(plan_->activation_capacity_bytes, 1));
         work_arenas_[slot] =

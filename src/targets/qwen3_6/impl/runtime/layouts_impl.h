@@ -784,6 +784,12 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
 // `RopeMode::Yarn`. The single caller passes it straight into the sequence plan, so the ceiling is
 // resolved exactly once per Engine construction.
 std::uint32_t validate_target_options(DeviceContext& device, const EngineOptions& options) {
+    // The device-extent / host-tier split is a flash-next feature; this family keeps one logical
+    // and device extent and rejects the knobs instead of silently ignoring them.
+    if (options.kv_resident_tokens != 0 || options.kv_host_mib != 0) {
+        throw std::invalid_argument(
+            "kv_resident_tokens/kv_host_mib are only supported by the qwen3.8-flash-next package");
+    }
     // This call is also where every rope-option rejection lives (unsupported variant, Vision,
     // DFlash, wrong origin, factor that overshoots the 1,048,576 product ceiling) -- see
     // yarn_rope.h.
@@ -1044,9 +1050,14 @@ make_sequence_planner_impl(DeviceContext& device, const EngineOptions& options,
 
 std::unique_ptr<SequencePlanImpl>
 finalize_sequence_plan_impl(std::unique_ptr<qwen3_6::detail::SequencePlannerImpl<Variant>> planner,
-                            std::uint32_t main_page_groups) {
+                            std::uint32_t main_page_groups, std::uint32_t resident_page_groups) {
     if (planner == nullptr || planner->minimum == nullptr) {
         throw std::invalid_argument("Qwen3.6 sequence planner is empty");
+    }
+    if (resident_page_groups != 0 && resident_page_groups != main_page_groups) {
+        throw std::invalid_argument(
+            "Qwen3.6 does not support a device-resident KV extent distinct from the logical "
+            "capacity");
     }
     const std::size_t expected = planner->curve.reservation_bytes(main_page_groups);
     std::unique_ptr<SequencePlanImpl> plan;

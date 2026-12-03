@@ -79,7 +79,10 @@ public:
     SequencePlanner& operator=(const SequencePlanner&) = delete;
 
     [[nodiscard]] const runtime::SequenceCapacityCurve& capacity_curve() const noexcept;
-    [[nodiscard]] SequencePlan<Variant> finalize(std::uint32_t main_page_groups) &&;
+    // `resident_page_groups` selects the device-resident extent. `0` (the default) keeps it equal
+    // to the logical `main_page_groups`, preserving the historical single-extent plan.
+    [[nodiscard]] SequencePlan<Variant>
+    finalize(std::uint32_t main_page_groups, std::uint32_t resident_page_groups = 0) &&;
 
 public:
     explicit SequencePlanner(std::unique_ptr<detail::SequencePlannerImpl<Variant>> impl) noexcept;

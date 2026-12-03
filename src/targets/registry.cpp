@@ -141,7 +141,8 @@ ConstructedTarget construct_registered(const EngineOptions& options, ExecutionCo
             execution.dev[static_cast<std::size_t>(rank)]->device));
     }
     (void)runtime::resolve_kv_capacity_symmetric(options.kv_capacity, curve,
-                                                 preflight_runtime_bytes);
+                                                 preflight_runtime_bytes,
+                                                 options.kv_resident_tokens);
 
     auto progress     = artifact_progress(options.load_progress);
     auto materialized = artifact::materialize(reader, load_plan.materialization(), execution,
@@ -158,9 +159,11 @@ ConstructedTarget construct_registered(const EngineOptions& options, ExecutionCo
         free_before_runtime.push_back(
             current_free_device_bytes(execution.dev[static_cast<std::size_t>(rank)]->device));
     }
-    runtime::KvCapacityResolution capacity_resolution =
-        runtime::resolve_kv_capacity_symmetric(options.kv_capacity, curve, free_before_runtime);
-    auto sequence_plan = std::move(sequence_planner).finalize(capacity_resolution.main_page_groups);
+    runtime::KvCapacityResolution capacity_resolution = runtime::resolve_kv_capacity_symmetric(
+        options.kv_capacity, curve, free_before_runtime, options.kv_resident_tokens);
+    auto sequence_plan = std::move(sequence_planner)
+                             .finalize(capacity_resolution.main_page_groups,
+                                       capacity_resolution.resident_page_groups);
     if (sequence_plan.device_reservation_bytes() != capacity_resolution.runtime_reservation_bytes ||
         sequence_plan.kv_capacity() != capacity_resolution.resolved_tokens) {
         throw std::logic_error("resolved KV capacity does not match the finalized target plan");

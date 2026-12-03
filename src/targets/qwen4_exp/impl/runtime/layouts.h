@@ -28,6 +28,9 @@ struct SequencePlanImpl<NINFER_QWEN4EXP_VARIANT> {
     std::uint32_t capacity                 = 0;
     std::uint32_t kv_capacity              = 0;
     std::uint32_t main_page_groups         = 0;
+    // Device-resident Main KV extent. Equal to `main_page_groups` unless the caller decoupled the
+    // device budget from the admitted logical capacity; `capacity`/`kv_capacity` stay logical.
+    std::uint32_t resident_page_groups     = 0;
     std::uint32_t max_concurrency          = 1;
     std::uint32_t prefill_chunk            = 0;
     int device                             = 0;
@@ -55,6 +58,6 @@ make_sequence_planner_impl(DeviceContext& device, const EngineOptions& options,
                            WeightsProfile weights_profile);
 [[nodiscard]] std::unique_ptr<SequencePlanImpl>
 finalize_sequence_plan_impl(std::unique_ptr<qwen4_exp::detail::SequencePlannerImpl<Variant>> planner,
-                            std::uint32_t main_page_groups);
+                            std::uint32_t main_page_groups, std::uint32_t resident_page_groups);
 
 } // namespace ninfer::targets::qwen4_exp::detail::NINFER_QWEN4EXP_RUNTIME_NS

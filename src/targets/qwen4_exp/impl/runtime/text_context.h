@@ -102,8 +102,12 @@ public:
               std::uint32_t forward_tokens);
     TextState(DeviceContext& device, const ModelView& model, std::uint32_t kv_capacity_tokens,
               std::uint32_t forward_tokens, int tp, int rank);
+    // `device_page_groups` is the device-resident Main KV extent in page groups; `0` means the
+    // logical extent derived from `kv_capacity_tokens`. Until host-tier paging is activated a
+    // device extent distinct from the logical one is rejected before any KV allocation.
     TextState(DeviceContext& device, const ModelView& model, std::uint32_t kv_capacity_tokens,
-              std::uint32_t forward_tokens, int tp, int rank, std::uint32_t replay_width);
+              std::uint32_t forward_tokens, int tp, int rank, std::uint32_t replay_width,
+              std::uint32_t device_page_groups = 0);
     ~TextState();
 
     void reset();

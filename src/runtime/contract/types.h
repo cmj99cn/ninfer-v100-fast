@@ -142,6 +142,11 @@ struct SequenceCapacityCurve {
 
     [[nodiscard]] std::size_t reservation_bytes(std::uint32_t main_page_groups) const;
     [[nodiscard]] std::uint32_t resolved_tokens(std::uint32_t main_page_groups) const;
+    // Device-resident budget for a page-group count that may be below `minimum_main_page_groups`.
+    // It is only meaningful for a zero-intercept, uniform per-group curve: exactly the flash-next
+    // curve, whose minimum reservation is `minimum_main_page_groups * per_group`. Targets with a
+    // separate fixed reservation component reject `kv_resident_tokens` before this is used.
+    [[nodiscard]] std::size_t resident_reservation_bytes(std::uint32_t resident_page_groups) const;
 };
 
 struct KvCapacityResolution {
@@ -149,6 +154,10 @@ struct KvCapacityResolution {
     std::uint32_t main_page_groups                   = 0;
     std::uint32_t maximum_main_page_groups           = 0;
     std::uint32_t resolved_tokens                    = 0;
+    // Device-resident extent. Equal to the logical plan when `kv_resident_tokens == 0`; otherwise
+    // the admitted capacity stays logical while only this many page groups are budgeted on device.
+    std::uint32_t resident_page_groups               = 0;
+    std::uint32_t resident_resolved_tokens           = 0;
     std::size_t minimum_runtime_reservation_bytes    = 0;
     std::size_t bytes_per_additional_main_page_group = 0;
     std::size_t runtime_reservation_bytes            = 0;

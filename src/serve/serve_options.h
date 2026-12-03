@@ -34,6 +34,8 @@ struct ServeOptions {
     double yarn_factor                     = 4.0;
     std::uint32_t yarn_origin              = 262144;
     KvCapacityPolicy kv_capacity           = KvCapacityPolicy::explicit_capacity(8192);
+    std::uint32_t kv_resident_tokens       = 0; // --kv-resident-tokens: device KV budget (0 = logical)
+    std::uint32_t kv_host_mib              = 0; // --kv-host-mib: pinned KV host tier slab (MiB)
     std::uint32_t max_concurrency          = 1;
     std::uint32_t max_pending_requests     = 16;
     std::uint32_t pending_timeout_ms       = 30000;

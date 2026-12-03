@@ -52,6 +52,8 @@ int main() {
     failures += check(defaults.kv_capacity.mode == ninfer::KvCapacityMode::Explicit &&
                           defaults.kv_capacity.explicit_tokens == defaults.max_context,
                       "default KV capacity does not follow max context");
+    failures += check(defaults.kv_resident_tokens == 0 && defaults.kv_host_mib == 0,
+                      "KV host-tier defaults are not disabled");
     failures += check(defaults.speculative.backend == ninfer::SpeculativeBackend::None,
                       "speculative decoding is not disabled by default");
     failures += check(defaults.response_store_max_records == kDefaultResponseStoreRecords &&
@@ -339,6 +341,11 @@ int main() {
                       "serve help omits media preparation controls");
     failures += check(serve_usage_text("ninfer-serve").find("--kv-capacity") != std::string::npos,
                       "serve help omits --kv-capacity");
+    failures += check(serve_usage_text("ninfer-serve").find("--kv-resident-tokens") !=
+                          std::string::npos,
+                      "serve help omits --kv-resident-tokens");
+    failures += check(serve_usage_text("ninfer-serve").find("--kv-host-mib") != std::string::npos,
+                      "serve help omits --kv-host-mib");
     failures += check(serve_usage_text("ninfer-serve").find("--response-store-max-mib") !=
                           std::string::npos,
                       "serve help omits Responses store limits");
@@ -358,6 +365,19 @@ int main() {
                           automatic.kv_capacity.automatic_headroom_bytes ==
                               ninfer::kDefaultKvCapacityHeadroomBytes,
                       "--kv-capacity auto did not select automatic sizing");
+
+    const ServeOptions kv_host_tier = parse({"ninfer-serve", "model.ninfer",
+                                             "--kv-resident-tokens", "65536",
+                                             "--kv-host-mib", "3072"});
+    failures += check(kv_host_tier.kv_resident_tokens == 65536 &&
+                          kv_host_tier.kv_host_mib == 3072,
+                      "--kv-resident-tokens/--kv-host-mib did not reach ServeOptions");
+    bool negative_resident_rejected = false;
+    try {
+        (void)parse({"ninfer-serve", "model.ninfer", "--kv-resident-tokens", "-1"});
+    } catch (const std::invalid_argument&) { negative_resident_rejected = true; }
+    failures += check(negative_resident_rejected,
+                      "negative --kv-resident-tokens was accepted");
 
     const ServeOptions logged = parse({"ninfer-serve", "model.ninfer", "--request-log-jsonl",
                                        "requests.jsonl", "--api-key", "do-not-log"});

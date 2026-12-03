@@ -153,6 +153,21 @@ inline TextState::TextState(DeviceContext& device, const ModelView& model,
                             std::uint32_t kv_capacity_tokens, std::uint32_t forward_tokens)
     : TextState(device, model, kv_capacity_tokens, forward_tokens, 1, 0) {}
 
+// The logical extent is the historical `floor(kv_capacity_tokens / 64) + 1` page count. Task 3
+// only plumbs a separate device extent: a device page-group count distinct from the logical one is
+// rejected here, and this function runs while initializing `pages_`, which is declared before every
+// KV plane and pinned host buffer, so no KV/host allocation has happened yet.
+inline std::size_t text_state_page_count(std::uint32_t kv_capacity_tokens,
+                                         std::uint32_t device_page_groups) {
+    const std::uint32_t logical_page_groups = kv_capacity_tokens / 64;
+    const std::uint32_t resolved_page_groups =
+        device_page_groups == 0 ? logical_page_groups : device_page_groups;
+    if (resolved_page_groups != logical_page_groups) {
+        throw std::invalid_argument("KV host tier paging is not enabled yet");
+    }
+    return static_cast<std::size_t>(resolved_page_groups) + 1;
+}
+
 inline std::int32_t count_qsa_layers(std::size_t layers) {
     std::int32_t count = 0;
     for (std::size_t layer = 0; layer < layers; ++layer) {
@@ -192,11 +207,13 @@ inline TextState::TextState(DeviceContext& device, const ModelView& model,
 
 inline TextState::TextState(DeviceContext& device, const ModelView& model,
                             std::uint32_t kv_capacity_tokens, std::uint32_t forward_tokens,
-                            int tp, int rank, std::uint32_t replay_width)
+                            int tp, int rank, std::uint32_t replay_width,
+                            std::uint32_t device_page_groups)
     : device_scope_(device.device), ple_source_(model.ple.rows), device_(device.device),
       rank_(rank), stream_(device.stream),
       layers_(model.loaded_layers), forward_tokens_(forward_tokens == 0 ? 1 : forward_tokens),
-      pages_(kv_capacity_tokens / 64 + 1), kv_heads_(TextConfig::kv_heads / tp),
+      pages_(text_state_page_count(kv_capacity_tokens, device_page_groups)),
+      kv_heads_(TextConfig::kv_heads / tp),
       gdn_key_heads_(TextConfig::gdn_key_heads / tp),
       gdn_value_heads_(TextConfig::gdn_value_heads / tp),
       conv_channels_(2 * gdn_key_heads_ * TextConfig::gdn_head_dim +

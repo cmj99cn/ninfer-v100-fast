@@ -177,6 +177,14 @@ struct EngineOptions {
     double yarn_factor                 = 4.0;
     std::uint32_t yarn_origin          = 262144;
     KvCapacityPolicy kv_capacity       = KvCapacityPolicy::explicit_capacity(2048);
+    // Device-resident KV budget in tokens, decoupled from the logical `kv_capacity` admission
+    // ceiling. `0` (default) keeps the device extent equal to the logical capacity. A positive value
+    // below the logical capacity is only supported by the qwen3.8-flash-next package, and requires
+    // speculative decoding and prefix caching to be disabled until host-tier paging is activated.
+    std::uint32_t kv_resident_tokens   = 0;
+    // Pinned host slab budget for the KV host tier in MiB. `0` (default) sizes it for the full
+    // logical remainder. Only meaningful when `kv_resident_tokens != 0`.
+    std::uint32_t kv_host_mib          = 0;
     std::uint32_t max_concurrency      = 1;
     std::uint32_t max_pending_requests = 16;
     std::uint32_t pending_timeout_ms   = 30000;

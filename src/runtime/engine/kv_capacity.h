@@ -7,9 +7,15 @@
 
 namespace ninfer::runtime {
 
+// `resident_tokens == 0` keeps the device extent equal to the logical resolution (today's
+// behavior and bytes). A positive value decouples the device-resident page-group budget from the
+// admitted logical capacity: `main_page_groups` / `resolved_tokens` still come from `policy`, while
+// `resident_page_groups` / `resident_resolved_tokens` and `runtime_reservation_bytes` cover only
+// the resident extent (clamped to [1, logical pages]).
 [[nodiscard]] KvCapacityResolution resolve_kv_capacity(const KvCapacityPolicy& policy,
                                                        const SequenceCapacityCurve& curve,
-                                                       std::size_t available_runtime_bytes);
+                                                       std::size_t available_runtime_bytes,
+                                                       std::uint32_t resident_tokens = 0);
 
 // Resolves one KV capacity plan shared by every device in a tensor-parallel group. KV addressing
 // requires every device to carry the same number of Main KV pages (attention/KV addressing is
@@ -30,6 +36,7 @@ namespace ninfer::runtime {
 // call sites are untouched and do not need to route through this function).
 [[nodiscard]] KvCapacityResolution
 resolve_kv_capacity_symmetric(const KvCapacityPolicy& policy, const SequenceCapacityCurve& curve,
-                              std::span<const std::size_t> available_runtime_bytes_per_device);
+                              std::span<const std::size_t> available_runtime_bytes_per_device,
+                              std::uint32_t resident_tokens = 0);
 
 } // namespace ninfer::runtime

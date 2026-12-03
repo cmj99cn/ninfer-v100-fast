@@ -73,10 +73,11 @@ const runtime::SequenceCapacityCurve& SequencePlanner<Variant>::capacity_curve()
 }
 
 template <>
-SequencePlan<Variant> SequencePlanner<Variant>::finalize(std::uint32_t main_page_groups) && {
+SequencePlan<Variant> SequencePlanner<Variant>::finalize(std::uint32_t main_page_groups,
+                                                         std::uint32_t resident_page_groups) && {
     if (impl_ == nullptr) { throw std::logic_error("sequence planner is empty"); }
     return SequencePlan<Variant>(detail::NINFER_QWEN36_RUNTIME_NS::finalize_sequence_plan_impl(
-        std::move(impl_), main_page_groups));
+        std::move(impl_), main_page_groups, resident_page_groups));
 }
 
 template <>

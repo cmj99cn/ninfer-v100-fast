@@ -205,7 +205,8 @@ void apply_chat_template_kwargs(const std::string& text, ServeOptions& options,
 std::string serve_usage_text(const char* argv0) {
     return std::string("usage: ") + argv0 +
            " <model.ninfer> [--host H] [--port N] [--api-key KEY] "
-           "[--model-id ID] [--max-context N] [--kv-capacity N|auto] [--max-concurrency N] "
+           "[--model-id ID] [--max-context N] [--kv-capacity N|auto] "
+           "[--kv-resident-tokens N] [--kv-host-mib N] [--max-concurrency N] "
            "[--rope native|yarn] [--yarn-factor F] [--yarn-origin O] "
            "[--max-pending-requests N] [--pending-timeout-ms N] "
            "[--prefill-chunk N] [--log-stats-interval-ms N] [--device N] [--tp 1|2|4] "
@@ -246,6 +247,10 @@ std::string serve_usage_text(const char* argv0) {
            "       --kv-capacity auto leaves " +
            std::to_string(kDefaultKvCapacityHeadroomBytes / (1024ULL * 1024ULL)) +
            " MiB of sizing headroom\n"
+           "       --kv-resident-tokens N decouples the device-resident KV budget from the\n"
+           "       logical --kv-capacity ceiling (qwen3.8-flash-next only; 0 = logical extent).\n"
+           "       --kv-host-mib N sizes the pinned KV host-tier slab in MiB (0 = full logical\n"
+           "       remainder); it requires --kv-resident-tokens and is not active yet.\n"
             "       --no-prefix-reuse disables compatible-prefix caching (enabled by default).\n"
             "       Prefix reuse supports --tp 2 with --spec mtp, including exact prompt hits.\n"
             "       Reuse resumes a retained frontier or complete turn/response checkpoint;\n"
@@ -372,6 +377,12 @@ ServeOptions parse_serve_options(int argc, char** argv) {
         } else if (arg == "--kv-capacity") {
             options.kv_capacity  = parse_kv_capacity(require_value("--kv-capacity"));
             kv_capacity_explicit = true;
+        } else if (arg == "--kv-resident-tokens") {
+            options.kv_resident_tokens = static_cast<std::uint32_t>(parse_nonnegative_int(
+                require_value("--kv-resident-tokens"), "kv-resident-tokens"));
+        } else if (arg == "--kv-host-mib") {
+            options.kv_host_mib = static_cast<std::uint32_t>(
+                parse_nonnegative_int(require_value("--kv-host-mib"), "kv-host-mib"));
         } else if (arg == "--max-concurrency") {
             options.max_concurrency = static_cast<std::uint32_t>(
                 parse_nonnegative_int(require_value("--max-concurrency"), "max-concurrency"));
