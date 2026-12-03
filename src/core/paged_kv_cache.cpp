@@ -240,7 +240,9 @@ PagedKVHostTier::PagedKVHostTier(const PagedKVPool& pool, std::uint32_t host_pag
       buffer_(checked_host_tier_bytes(pool, host_page_capacity)),
       page_bytes_(pool.per_page_bytes()),
       page_capacity_(host_page_capacity),
-      residency_(pool.page_group_count(), PagedKVResidency::Device) {}
+      residency_(pool.page_group_count(), PagedKVResidency::Device),
+      host_owner_(host_page_capacity),
+      device_slot_(pool.page_group_count()) {}
 
 std::uint32_t PagedKVHostTier::page_capacity() const noexcept { return page_capacity_; }
 
@@ -268,8 +270,26 @@ void PagedKVHostTier::require_in_range(std::int32_t page_id, std::uint32_t host_
 bool PagedKVHostTier::spill_page_to_host(std::int32_t page_id, std::uint32_t host_page,
                                          cudaStream_t stream) {
     require_in_range(page_id, host_page);
-    if (!pool_->copy_page_d2h(host_page_data(host_page), page_id, stream)) { return false; }
-    residency_[static_cast<std::size_t>(page_id)] = PagedKVResidency::Host;
+    const auto page_index = static_cast<std::size_t>(page_id);
+
+    const std::optional<std::uint32_t> backing_slot = device_slot_[page_index];
+    if (backing_slot.has_value() && *backing_slot != host_page) {
+        throw std::logic_error(
+            "Paged KV host tier device page is already host-backed in another slot");
+    }
+    const std::optional<std::int32_t> slot_owner = host_owner_[host_page];
+    if (slot_owner.has_value() && *slot_owner != page_id) {
+        throw std::logic_error(
+            "Paged KV host tier host slot is already owned by another device page");
+    }
+
+    if (!pool_->copy_page_d2h(host_page_data(host_page), page_id, stream)) {
+        (void)cudaGetLastError();
+        throw std::runtime_error("Paged KV host tier spill copy failed");
+    }
+    device_slot_[page_index]            = host_page;
+    host_owner_[host_page]              = page_id;
+    residency_[page_index]              = PagedKVResidency::Host;
     ++spill_count_;
     return true;
 }
@@ -277,10 +297,55 @@ bool PagedKVHostTier::spill_page_to_host(std::int32_t page_id, std::uint32_t hos
 bool PagedKVHostTier::restore_page_from_host(std::int32_t page_id, std::uint32_t host_page,
                                              cudaStream_t stream) {
     require_in_range(page_id, host_page);
-    if (!pool_->copy_page_h2d(host_page_data(host_page), page_id, stream)) { return false; }
-    residency_[static_cast<std::size_t>(page_id)] = PagedKVResidency::Device;
+    const auto page_index = static_cast<std::size_t>(page_id);
+
+    if (residency_[page_index] != PagedKVResidency::Host ||
+        device_slot_[page_index] != std::optional<std::uint32_t>(host_page) ||
+        host_owner_[host_page] != std::optional<std::int32_t>(page_id)) {
+        throw std::logic_error(
+            "Paged KV host tier restore does not name the owning host-resident pair");
+    }
+
+    if (!pool_->copy_page_h2d(host_page_data(host_page), page_id, stream)) {
+        (void)cudaGetLastError();
+        throw std::runtime_error("Paged KV host tier restore copy failed");
+    }
+    device_slot_[page_index].reset();
+    host_owner_[host_page].reset();
+    residency_[page_index] = PagedKVResidency::Device;
     ++restore_count_;
     return true;
+}
+
+void PagedKVHostTier::mark_device_resident(std::int32_t page_id) {
+    if (page_id < 0 || static_cast<std::uint32_t>(page_id) >= pool_->page_group_count()) {
+        throw std::out_of_range("Paged KV host tier physical page is out of range");
+    }
+    const auto page_index = static_cast<std::size_t>(page_id);
+    const std::optional<std::uint32_t> backing_slot = device_slot_[page_index];
+    if (backing_slot.has_value()) {
+        if (host_owner_[*backing_slot] == std::optional<std::int32_t>(page_id)) {
+            host_owner_[*backing_slot].reset();
+        }
+        device_slot_[page_index].reset();
+    }
+    residency_[page_index] = PagedKVResidency::Device;
+}
+
+std::optional<std::int32_t>
+PagedKVHostTier::host_page_owner(std::uint32_t host_page) const {
+    if (host_page >= page_capacity_) {
+        throw std::out_of_range("Paged KV host tier host page is out of range");
+    }
+    return host_owner_[host_page];
+}
+
+std::optional<std::uint32_t>
+PagedKVHostTier::device_host_slot(std::int32_t page_id) const {
+    if (page_id < 0 || static_cast<std::uint32_t>(page_id) >= pool_->page_group_count()) {
+        throw std::out_of_range("Paged KV host tier physical page is out of range");
+    }
+    return device_slot_[static_cast<std::size_t>(page_id)];
 }
 
 PagedKVResidency PagedKVHostTier::residency(std::int32_t page_id) const {

@@ -8,6 +8,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -188,6 +189,11 @@ enum class PagedKVResidency : std::uint8_t {
  * `cudaMemcpyAsync` transfers using the same plane-major host layout as PagedKVPool::copy_page_d2h;
  * neither decodes, scales, repacks, or recomputes any KV byte.
  *
+ * Ownership is exclusive: a host slot is owned by at most one device page and a device page is
+ * host-backed in at most one slot. A spill may refresh the page already owning the named slot, but
+ * it may not move an already host-resident page to a different slot or claim an occupied slot.
+ * Restore must name the owning pair and is only valid while the page is host-resident.
+ *
  * Residency is scheduling metadata only: it is updated when the copy is enqueued, so a caller that
  * relies on a page having reached the host must order the copy stream with a wait first.
  */
@@ -208,15 +214,34 @@ public:
     [[nodiscard]] const void* host_page_data(std::uint32_t host_page) const noexcept;
     [[nodiscard]] void* host_page_data(std::uint32_t host_page) noexcept;
 
-    // Verbatim D2H / H2D of one physical page across every storage plane. Returns false only when
-    // a copy could not be enqueued (the failed CUDA error is cleared, mirroring copy_page_d2h/h2d);
-    // an out-of-range page throws.
+    // Verbatim D2H of one physical page across every storage plane. Throws std::logic_error when
+    // ownership conflicts and std::runtime_error when the copy fails (the CUDA error is cleared
+    // first); a failed copy leaves the previous ownership and residency untouched. An out-of-range
+    // page or slot throws std::out_of_range.
     [[nodiscard]] bool spill_page_to_host(std::int32_t page_id, std::uint32_t host_page,
                                           cudaStream_t stream);
+
+    // Verbatim H2D from the owning slot of a host-resident page. Throws std::logic_error for a
+    // non-host-resident page or a slot that is not the owning pair, and std::runtime_error when
+    // the copy fails (CUDA error cleared first); a failed copy keeps the page host-resident.
     [[nodiscard]] bool restore_page_from_host(std::int32_t page_id, std::uint32_t host_page,
                                               cudaStream_t stream);
 
+    // Records that a page's authoritative bytes now live in its device slot, e.g. after a caller
+    // wrote a fresh page directly there. If the page was host-resident, its host slot is released
+    // because that stale backing must no longer be eligible for restore. Out-of-range throws.
+    void mark_device_resident(std::int32_t page_id);
+
     [[nodiscard]] PagedKVResidency residency(std::int32_t page_id) const;
+
+    // Owning device page of `host_page`, or std::nullopt when the slot is free. Out-of-range
+    // throws std::out_of_range.
+    [[nodiscard]] std::optional<std::int32_t> host_page_owner(std::uint32_t host_page) const;
+
+    // Host slot backing `page_id`, or std::nullopt when the page is device-resident. Out-of-range
+    // throws std::out_of_range.
+    [[nodiscard]] std::optional<std::uint32_t> device_host_slot(std::int32_t page_id) const;
+
     [[nodiscard]] std::uint64_t spill_count() const noexcept;
     [[nodiscard]] std::uint64_t restore_count() const noexcept;
 
@@ -228,6 +253,8 @@ private:
     std::size_t page_bytes_      = 0;
     std::uint32_t page_capacity_ = 0;
     std::vector<PagedKVResidency> residency_;
+    std::vector<std::optional<std::int32_t>> host_owner_;
+    std::vector<std::optional<std::uint32_t>> device_slot_;
     std::uint64_t spill_count_   = 0;
     std::uint64_t restore_count_ = 0;
 };

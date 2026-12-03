@@ -8,7 +8,9 @@
 
 #include <cstdint>
 #include <cstring>
+#include <exception>
 #include <iostream>
+#include <optional>
 #include <vector>
 
 namespace {
@@ -84,6 +86,127 @@ int expect_equal(const void* actual, const void* expected, std::size_t bytes, co
     if (std::memcmp(actual, expected, bytes) == 0) { return 0; }
     std::cerr << label << " is not byte-identical\n";
     return 1;
+}
+
+template <typename Fn>
+int expect_throw(const char* label, Fn&& fn) {
+    try {
+        fn();
+    } catch (const std::exception&) {
+        return 0;
+    }
+    std::cerr << label << ": expected a thrown exception\n";
+    return 1;
+}
+
+// Host-tier ownership bookkeeping: exclusive slot/page ownership, pair-checked restore, conflict
+// rejection, and the residency transitions driven by spill/restore/mark_device_resident.
+int run_ownership_case() {
+    using ninfer::PagedKVResidency;
+
+    auto planned = plan_paged_cache(4, 4, 1, {{ninfer::DType::I8, 8, 1}});
+    ninfer::DeviceArena arena(planned.bytes);
+    ninfer::PagedKVPool pool({arena.base(), arena.capacity()}, planned.layout);
+    ninfer::PagedKVHostTier tier(pool, 3);
+
+    int failures = 0;
+    const auto expect_owner = [&](std::uint32_t host_page, std::optional<std::int32_t> owner) {
+        if (tier.host_page_owner(host_page) != owner) {
+            ++failures;
+            std::cerr << "ownership: host slot " << host_page << " owner is wrong\n";
+        }
+    };
+    const auto expect_slot = [&](std::int32_t page_id, std::optional<std::uint32_t> slot) {
+        if (tier.device_host_slot(page_id) != slot) {
+            ++failures;
+            std::cerr << "ownership: device page " << page_id << " slot is wrong\n";
+        }
+    };
+
+    expect_owner(2, std::nullopt);
+    expect_slot(1, std::nullopt);
+
+    if (!tier.spill_page_to_host(1, 2, nullptr)) {
+        std::cerr << "ownership: first spill failed\n";
+        return failures + 1;
+    }
+    expect_owner(2, std::optional<std::int32_t>(1));
+    expect_slot(1, std::optional<std::uint32_t>(2));
+    if (tier.residency(1) != PagedKVResidency::Host) {
+        ++failures;
+        std::cerr << "ownership: spilled page did not become host-resident\n";
+    }
+
+    failures += expect_throw("ownership: duplicate host slot",
+                             [&] { (void)tier.spill_page_to_host(3, 2, nullptr); });
+    failures += expect_throw("ownership: duplicate device page",
+                             [&] { (void)tier.spill_page_to_host(1, 0, nullptr); });
+    expect_owner(2, std::optional<std::int32_t>(1));
+    expect_slot(3, std::nullopt);
+
+    // Re-spilling the same page into its own slot refreshes it and is permitted.
+    if (!tier.spill_page_to_host(1, 2, nullptr)) {
+        std::cerr << "ownership: same-slot re-spill failed\n";
+        return failures + 1;
+    }
+    expect_owner(2, std::optional<std::int32_t>(1));
+    expect_slot(1, std::optional<std::uint32_t>(2));
+
+    failures += expect_throw("ownership: restore non-host page",
+                             [&] { (void)tier.restore_page_from_host(0, 0, nullptr); });
+    failures += expect_throw("ownership: restore wrong slot",
+                             [&] { (void)tier.restore_page_from_host(1, 0, nullptr); });
+    failures += expect_throw("ownership: restore non-owning page",
+                             [&] { (void)tier.restore_page_from_host(3, 2, nullptr); });
+
+    if (!tier.restore_page_from_host(1, 2, nullptr)) {
+        std::cerr << "ownership: restore of owning pair failed\n";
+        return failures + 1;
+    }
+    expect_owner(2, std::nullopt);
+    expect_slot(1, std::nullopt);
+    if (tier.residency(1) != PagedKVResidency::Device) {
+        ++failures;
+        std::cerr << "ownership: restored page did not become device-resident\n";
+    }
+    failures += expect_throw("ownership: restore after restore",
+                             [&] { (void)tier.restore_page_from_host(1, 2, nullptr); });
+
+    // Writing a fresh page into the device slot releases the stale host backing.
+    if (!tier.spill_page_to_host(1, 2, nullptr)) {
+        std::cerr << "ownership: spill before mark failed\n";
+        return failures + 1;
+    }
+    tier.mark_device_resident(1);
+    expect_owner(2, std::nullopt);
+    expect_slot(1, std::nullopt);
+    if (tier.residency(1) != PagedKVResidency::Device) {
+        ++failures;
+        std::cerr << "ownership: mark_device_resident left the page host-resident\n";
+    }
+    failures += expect_throw("ownership: restore after mark_device_resident",
+                             [&] { (void)tier.restore_page_from_host(1, 2, nullptr); });
+
+    tier.mark_device_resident(0);
+    if (tier.residency(0) != PagedKVResidency::Device) {
+        ++failures;
+        std::cerr << "ownership: fresh page is not device-resident\n";
+    }
+
+    failures += expect_throw("ownership: spill device out of range",
+                             [&] { (void)tier.spill_page_to_host(4, 0, nullptr); });
+    failures += expect_throw("ownership: spill slot out of range",
+                             [&] { (void)tier.spill_page_to_host(0, 3, nullptr); });
+    failures += expect_throw("ownership: owner query out of range",
+                             [&] { (void)tier.host_page_owner(3); });
+    failures += expect_throw("ownership: slot query out of range",
+                             [&] { (void)tier.device_host_slot(-1); });
+
+    if (cudaStreamSynchronize(nullptr) != cudaSuccess) {
+        std::cerr << "ownership: stream sync failed\n";
+        return failures + 1;
+    }
+    return failures;
 }
 
 // Extracts one page's expected host-slab image from a full-plane device snapshot using only the
@@ -245,6 +368,7 @@ int main() {
     failures += run_case("bf16 head-major",
                          ninfer::PagedKVPlaneOrder::HeadMajor,
                          {{ninfer::DType::BF16, 32, 4}, {ninfer::DType::BF16, 32, 4}});
+    failures += run_ownership_case();
 
     if (failures == 0) {
         std::cout << "All paged KV host tier tests passed.\n";
