@@ -173,6 +173,22 @@ int run(cudaStream_t stream) {
         QsaPageCache zero(8, 2, 4, 0, 0, stream);
     });
 
+    // A failed transition after the first page has already been attached poisons the cache; every
+    // later page operation must say so until reset() discards the partial request.
+    {
+        const std::uint32_t pages[] = {0U, 8U};
+        expect_throw<std::invalid_argument>("partial transition with an out-of-range page",
+                                           [&] { cache.ensure_write_pages(pages, stream); });
+        expect_throw<std::logic_error>("page operation after a poisoned transition", [&] {
+            const std::uint32_t one[] = {1U};
+            cache.ensure_write_pages(one, stream);
+        });
+        cache.reset(stream);
+        ensure_write(cache, 1, stream);
+        check(cache.state(1) == KvPageState::Device, "reset did not clear the poisoned state");
+        cache.reset(stream);
+    }
+
     check(cache.logical_pages() == 8, "logical page count");
     check(cache.device_pages() == 3, "device page count");
 

@@ -90,12 +90,28 @@ std::size_t SequenceCapacityCurve::resident_reservation_bytes(
             "resident KV budgeting requires a token/resident split of the per-group cost");
     }
     // Only the token K/V planes shrink with the device extent; the always-resident remainder
-    // (index-K) is allocated for every logical page group.
-    return checked_add(checked_mul(resident_groups, main_page_token_bytes,
-                                   "resident sequence capacity token budget overflows size_t"),
-                       checked_mul(logical_groups, main_page_resident_bytes,
-                                   "resident sequence capacity index budget overflows size_t"),
-                       "resident sequence capacity reservation overflows size_t");
+    // (index-K) is allocated for every logical page group. The resident-only fixed buffers and
+    // per-page page tables are part of the same device allocation and are charged here.
+    const std::size_t token_bytes =
+        checked_mul(resident_groups, main_page_token_bytes,
+                    "resident sequence capacity token budget overflows size_t");
+    const std::size_t index_bytes =
+        checked_mul(logical_groups, main_page_resident_bytes,
+                    "resident sequence capacity index budget overflows size_t");
+    const std::size_t token_table_bytes =
+        checked_mul(resident_groups, resident_per_token_page_bytes,
+                    "resident sequence capacity token table budget overflows size_t");
+    const std::size_t logical_table_bytes =
+        checked_mul(logical_groups, resident_per_logical_page_bytes,
+                    "resident sequence capacity logical table budget overflows size_t");
+    const std::size_t tables = checked_add(
+        checked_add(token_table_bytes, logical_table_bytes,
+                    "resident sequence capacity table budget overflows size_t"),
+        resident_fixed_bytes, "resident sequence capacity fixed budget overflows size_t");
+    return checked_add(
+        checked_add(token_bytes, index_bytes,
+                    "resident sequence capacity reservation overflows size_t"),
+        tables, "resident sequence capacity reservation overflows size_t");
 }
 
 std::uint32_t SequenceCapacityCurve::resolved_tokens(std::uint32_t main_page_groups) const {
@@ -174,9 +190,11 @@ KvCapacityResolution resolve_kv_capacity(const KvCapacityPolicy& policy,
     }
 
     // Logical and resident reservations coincide in the default path, preserving the exact bytes.
+    // The active path carries one more logical QSA page than `pages` (the trailing page), which
+    // the index plane and per-logical-page tables allocate for.
     const std::size_t reservation =
         resident_pages == pages ? curve.reservation_bytes(pages)
-                                : curve.resident_reservation_bytes(resident_pages, pages);
+                                : curve.resident_reservation_bytes(resident_pages, pages + 1U);
     if (reservation > capacity_budget) {
         throw std::invalid_argument("requested Engine runtime reservation requires " +
                                     std::to_string(reservation) + " bytes, but only " +

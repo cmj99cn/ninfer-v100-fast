@@ -1232,6 +1232,9 @@ inline void TextTrunk::run_qsa_layer(
     const std::array<Tensor, kMaximumDevices>& table_rows,
     std::array<Tensor, kMaximumDevices>& mixer_out,
     const std::array<Tensor, kMaximumDevices>& staging) {
+    // An empty span has no write page of its own; the host-tier write-base arithmetic below is
+    // only defined for T >= 1.
+    if (T == 0) { return; }
     const std::int32_t index_dim = TextConfig::index_head_dim;
     std::array<Tensor, kMaximumDevices> projected{};
     std::array<Weight, kMaximumDevices> output_weight{};
@@ -1361,6 +1364,12 @@ inline void TextTrunk::run_qsa_layer(
                                            cudaMemcpyDeviceToHost, stream_for(rank)));
             }
             CUDA_CHECK(cudaStreamSynchronize(stream_for(rank)));
+            static_assert(kBatch == 1, "QSA host-tier paging assumes one decode batch row");
+            if (qsa_state.host_positions[0] !=
+                static_cast<std::int32_t>(qsa_state.write_base)) {
+                throw std::logic_error(
+                    "QSA host-tier round must start at its write-base position");
+            }
             std::uint32_t live = static_cast<std::uint32_t>(T);
             if (has_valid_columns) {
                 live = std::min<std::uint32_t>(

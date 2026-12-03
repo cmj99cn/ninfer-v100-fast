@@ -406,11 +406,19 @@ TokenId run_long_prompt(DeviceContext& device, const detail::Variant::ModelView&
     // split that the production planner would reject cannot silently reach the grouping code.
     const std::uint32_t resident_tokens =
         environment_u32("NINFER_FLASH_NEXT_KV_RESIDENT", 0);
-    const std::uint32_t logical_page_groups = capacity / detail::Variant::kv_page_tokens;
-    const std::uint32_t chunk_pages =
-        (chunk + detail::Variant::kv_page_tokens - 1U) / detail::Variant::kv_page_tokens + 1U;
+    const std::uint32_t page_tokens = detail::Variant::kv_page_tokens;
+    const std::uint32_t logical_page_groups = capacity / page_tokens;
+    // Mirror the production planner: the chunk is alignment-rounded before its page count, and
+    // the floor uses the native-capacity maximum page count, not this run's logical extent.
+    const std::uint32_t alignment = detail::Variant::prefill_chunk_alignment;
+    const std::uint32_t aligned_chunk = ((chunk + alignment - 1U) / alignment) * alignment;
+    const std::uint32_t maximum_groups =
+        std::max<std::uint32_t>((capacity + page_tokens - 1U) / page_tokens,
+                                (detail::Variant::maximum_context + page_tokens - 1U) /
+                                    page_tokens);
+    const std::uint32_t chunk_pages = (aligned_chunk + page_tokens - 1U) / page_tokens;
     const std::uint32_t resident_floor =
-        std::min<std::uint32_t>(ops::kQsaSelectionCapacity, logical_page_groups) + chunk_pages + 2U;
+        std::min<std::uint32_t>(ops::kQsaSelectionCapacity, maximum_groups) + chunk_pages + 2U;
     std::uint32_t device_page_groups = 0;
     if (resident_tokens != 0) {
         const std::uint32_t requested = static_cast<std::uint32_t>(

@@ -367,9 +367,15 @@ int main() {
     //     (`resident_tokens == 0`) path still uses the historical logical reservation.
     // -----------------------------------------------------------------------------------------
     {
-        constexpr std::size_t kTokenByte  = 600;
-        constexpr std::size_t kIndexByte  = 400;
-        constexpr std::size_t kGroupByte  = kTokenByte + kIndexByte;
+        constexpr std::size_t kTokenByte      = 600;
+        constexpr std::size_t kIndexByte      = 400;
+        constexpr std::size_t kGroupByte      = kTokenByte + kIndexByte;
+        // The active extent includes the trailing logical QSA page (`main + 1`) plus the per-rank
+        // page tables and fixed buffers. The device-only (`resident_tokens == 0`) path must ignore
+        // all three additions.
+        constexpr std::size_t kResidentFixed  = 700;
+        constexpr std::size_t kTokenPageTable = 13;
+        constexpr std::size_t kLogicalPageTable = 17;
         const ninfer::runtime::SequenceCapacityCurve curve{
             .main_page_tokens                     = kPageTokens,
             .minimum_main_page_groups             = 1,
@@ -378,6 +384,9 @@ int main() {
             .main_page_resident_bytes             = kIndexByte,
             .minimum_device_reservation_bytes     = kGroupByte,
             .bytes_per_additional_main_page_group = kGroupByte,
+            .resident_fixed_bytes                 = kResidentFixed,
+            .resident_per_token_page_bytes        = kTokenPageTable,
+            .resident_per_logical_page_bytes      = kLogicalPageTable,
         };
 
         const auto logical = ninfer::runtime::resolve_kv_capacity(
@@ -388,12 +397,17 @@ int main() {
 
         const auto split = ninfer::runtime::resolve_kv_capacity(
             ninfer::KvCapacityPolicy::explicit_capacity(512), curve, 64ULL * kGiB, 256);
-        const std::size_t expected = 4ULL * kTokenByte + 8ULL * kIndexByte;
+        constexpr std::size_t kLogicalGroups = 9; // main(8) + trailing QSA page
+        const std::size_t expected = 4ULL * kTokenByte + kLogicalGroups * kIndexByte +
+                                     kResidentFixed + 4ULL * kTokenPageTable +
+                                     kLogicalGroups * kLogicalPageTable;
         failures += check(split.main_page_groups == 8 && split.resident_page_groups == 4,
                           "the split curve changed the logical or resident page counts");
         failures += check(split.runtime_reservation_bytes == expected,
-                          "the resident reservation did not charge token*resident + index*logical");
-        failures += check(expected == 5600, "the split reservation arithmetic changed");
+                          "the resident reservation did not charge token*resident + index*logical "
+                          "plus the fixed and per-page table bytes");
+        failures += check(expected == 6000 + 700 + 52 + 153,
+                          "the split reservation arithmetic changed");
     }
 
     if (failures == 0) { std::cout << "ok\n"; }

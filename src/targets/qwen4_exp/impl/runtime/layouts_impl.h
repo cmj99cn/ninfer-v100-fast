@@ -47,10 +47,15 @@ make_sequence_planner_impl(DeviceContext& device, const EngineOptions& options,
         .host_mib        = options.kv_host_mib,
         // M2 hosts speculative/provisional KV and prefix publish/restore on device only. This is
         // checked against the *resolved* extent in finalize, so a `kv_resident_tokens` request that
-        // the floor/cap folds back to the logical plan stays on the device-only path.
+        // the floor/cap folds back to the logical plan stays on the device-only path. A prefix
+        // host tier also activates on `prefix_cache.host_cache_mib` or a shared/create request even
+        // when `prefix_cache.enabled` is false, so the gate covers every activation input.
         .host_tier_scope_ok =
             options.speculative.backend == SpeculativeBackend::None &&
-            !options.prefix_cache.enabled,
+            !options.prefix_cache.enabled &&
+            options.prefix_cache.host_cache_mib == 0 &&
+            options.shared_host_tier == nullptr &&
+            !options.create_shared_host_tier,
         .device          = device.device,
         .tp              = options.tp,
     };
@@ -67,6 +72,24 @@ make_sequence_planner_impl(DeviceContext& device, const EngineOptions& options,
         std::min<std::uint32_t>(ops::kQsaSelectionCapacity, maximum_groups) +
         groups_for(planner->inputs.prefill_chunk, Variant::kv_page_tokens) + 2U;
 
+    // Active-path device metadata. Each QSA layer owns a logical->slot token table, and after the
+    // pool's unused block table is sized to the device extent it owns one more I32 per device
+    // page; the shared index page table is logical-page sized. Tails and span records are fixed.
+    // These mirror TextState's host-tier allocation exactly and are charged only on the resident
+    // path, so `kv_resident_tokens == 0` keeps the historical device-only reservation bytes.
+    constexpr std::size_t kRecordBatch = 1;
+    const std::size_t qsa_tail_bytes =
+        static_cast<std::size_t>(Variant::TextConfig::index_head_dim) * 4 * kRecordBatch * 2;
+    const std::size_t qsa_tail_rope_bytes = 3 * kRecordBatch * 4;
+    const std::size_t forward_tokens =
+        std::max<std::uint32_t>(planner->inputs.prefill_chunk, 1U);
+    const std::size_t resident_fixed_bytes =
+        static_cast<std::size_t>(Variant::qsa_layers) * (qsa_tail_bytes + qsa_tail_rope_bytes) +
+        qsa_tail_bytes + qsa_tail_rope_bytes +
+        static_cast<std::size_t>(Variant::TextConfig::index_head_dim) * forward_tokens *
+            kRecordBatch * 2 +
+        3 * forward_tokens * kRecordBatch * 4 + kRecordBatch * 4;
+
     planner->curve = runtime::SequenceCapacityCurve{
         .main_page_tokens                   = Variant::kv_page_tokens,
         .minimum_main_page_groups           = minimum_groups,
@@ -78,6 +101,11 @@ make_sequence_planner_impl(DeviceContext& device, const EngineOptions& options,
                                               static_cast<std::size_t>(minimum_groups - 1) *
                                                   Variant::bytes_per_additional_main_page_group,
         .bytes_per_additional_main_page_group = Variant::bytes_per_additional_main_page_group,
+        .resident_fixed_bytes               = resident_fixed_bytes,
+        .resident_per_token_page_bytes      =
+            static_cast<std::size_t>(Variant::qsa_layers) * sizeof(std::int32_t),
+        .resident_per_logical_page_bytes    =
+            static_cast<std::size_t>(Variant::qsa_layers + 1) * sizeof(std::int32_t),
     };
     return planner;
 }
@@ -98,7 +126,9 @@ finalize_sequence_plan_impl(std::unique_ptr<qwen4_exp::detail::SequencePlannerIm
     }
     if (resident_page_groups < main_page_groups && !planner->inputs.host_tier_scope_ok) {
         throw std::invalid_argument(
-            "kv_resident_tokens requires speculative decoding and prefix caching to be disabled");
+            "kv_resident_tokens host-tier paging is not supported with speculative decoding, "
+            "prefix caching, or a prefix host tier (prefix_cache.enabled, "
+            "prefix_cache.host_cache_mib, shared_host_tier, create_shared_host_tier)");
     }
 
     auto plan = std::make_unique<SequencePlanImpl>();
@@ -115,7 +145,7 @@ finalize_sequence_plan_impl(std::unique_ptr<qwen4_exp::detail::SequencePlannerIm
     plan->device_reservation_bytes =
         resident_page_groups == main_page_groups
             ? curve.reservation_bytes(main_page_groups)
-            : curve.resident_reservation_bytes(resident_page_groups, main_page_groups);
+            : curve.resident_reservation_bytes(resident_page_groups, main_page_groups + 1U);
     const WorkspaceRecipe recipe =
         text_workspace_recipe(planner->inputs.prefill_chunk, planner->inputs.max_concurrency);
     plan->workspace_capacity_bytes = recipe.lane_capacity_bytes;

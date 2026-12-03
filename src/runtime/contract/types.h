@@ -149,11 +149,20 @@ struct SequenceCapacityCurve {
     std::size_t main_page_resident_bytes             = 0;
     std::size_t minimum_device_reservation_bytes     = 0;
     std::size_t bytes_per_additional_main_page_group = 0;
+    // Additional bytes charged only by `resident_reservation_bytes` (the active host-tier budget).
+    // `minimum_device_reservation_bytes` / `bytes_per_additional_main_page_group` keep their
+    // historical device-only meaning, so these fields never change a `kv_resident_tokens == 0`
+    // plan. `resident_fixed_bytes` covers per-rank buffers that do not scale with pages (QSA tails
+    // and span records); the two per-page fields cover per-layer page-table metadata.
+    std::size_t resident_fixed_bytes                 = 0;
+    std::size_t resident_per_token_page_bytes        = 0;
+    std::size_t resident_per_logical_page_bytes      = 0;
 
     [[nodiscard]] std::size_t reservation_bytes(std::uint32_t main_page_groups) const;
     [[nodiscard]] std::uint32_t resolved_tokens(std::uint32_t main_page_groups) const;
     // Device-resident budget for a split extent: `resident_groups` token page groups plus the
-    // `logical_groups` always-resident index page groups. The curve must be zero-intercept and
+    // `logical_groups` always-resident index page groups (including the trailing QSA page), plus
+    // the resident-only fixed and per-page table bytes above. The curve must be zero-intercept and
     // uniform; the token/resident byte split must equal the per-group stride. This is only used by
     // a target that activates the host tier (flash-next).
     [[nodiscard]] std::size_t resident_reservation_bytes(std::uint32_t resident_groups,

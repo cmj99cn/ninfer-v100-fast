@@ -22,6 +22,7 @@
 
 #define NINFER_QWEN4EXP_VARIANT ::ninfer::targets::qwen3_8_flash_next::detail::Variant
 #define NINFER_QWEN4EXP_RUNTIME_NS flash_next_host_tier_test_runtime
+#include "targets/qwen4_exp/impl/runtime/layouts_impl.h"
 #include "targets/qwen4_exp/impl/runtime/text_context.h"
 #include "targets/qwen4_exp/impl/runtime/text_context_impl.h"
 
@@ -65,6 +66,47 @@ int run(ninfer::DeviceContext& device) {
 
     rt::TextState state(device, model, capacity_tokens, kPrefill, /*tp=*/1, /*rank=*/0,
                         /*replay_width=*/1, floor_groups, /*host_mib=*/0);
+
+    // The finalized plan's resident reservation is the preflight device budget; it must never be
+    // smaller than the device KV the constructed state actually owns. This harness loads fewer
+    // QSA layers than the full Variant, so the check is a lower bound (the plan is larger).
+    ninfer::EngineOptions plan_options;
+    plan_options.device          = device.device;
+    plan_options.tp              = 1;
+    plan_options.max_context     = capacity_tokens;
+    plan_options.max_concurrency = 1;
+    plan_options.prefill_chunk   = kPrefill;
+    plan_options.kv_resident_tokens = floor_groups * kPageTokens;
+    const auto plan = rt::finalize_sequence_plan_impl(
+        rt::make_sequence_planner_impl(device, plan_options,
+                                       detail::Variant::WeightsProfile::Nvfp4),
+        main_groups, floor_groups);
+    check(plan->device_reservation_bytes >= state.kv_payload_bytes(),
+          "the plan resident reservation is smaller than the real device KV allocation");
+
+    // M2 has no prefix host tier. Every input that can activate one while `enabled` is false must
+    // be rejected once the resolved extent actually splits.
+    const auto expect_scope_reject = [&](auto mutate) {
+        ninfer::EngineOptions rejected = plan_options;
+        mutate(rejected);
+        bool threw = false;
+        try {
+            (void)rt::finalize_sequence_plan_impl(
+                rt::make_sequence_planner_impl(device, rejected,
+                                               detail::Variant::WeightsProfile::Nvfp4),
+                main_groups, floor_groups);
+        } catch (const std::invalid_argument&) { threw = true; }
+        check(threw, "the planner accepted a host-tier split with a prefix host-tier request");
+    };
+    expect_scope_reject([](ninfer::EngineOptions& options) {
+        options.prefix_cache.host_cache_mib = 1024;
+    });
+    expect_scope_reject([](ninfer::EngineOptions& options) {
+        options.prefix_cache.enabled = true;
+    });
+    expect_scope_reject([](ninfer::EngineOptions& options) {
+        options.create_shared_host_tier = true;
+    });
 
     check(state.qsa_host_tier_active(), "the constructed state did not activate the host tier");
     check(state.qsa_cache_count() == 1, "the 4-layer harness should own exactly one QSA cache");

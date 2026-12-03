@@ -102,57 +102,78 @@ public:
     }
 
     void ensure_write_pages(std::span<const std::uint32_t> pages, cudaStream_t stream) {
+        require_usable();
         require_stream(stream);
-        for (const std::uint32_t page : pages) {
-            require_logical(page);
-            switch (state_[page]) {
-                case KvPageState::Unwritten: {
-                    const std::uint32_t slot = acquire_slot(stream);
-                    tier_.mark_device_resident(static_cast<std::int32_t>(slot));
-                    attach(slot, page);
-                    break;
+        bool mutated = false;
+        try {
+            for (const std::uint32_t page : pages) {
+                require_logical(page);
+                switch (state_[page]) {
+                    case KvPageState::Unwritten: {
+                        const std::uint32_t slot = acquire_slot(stream);
+                        tier_.mark_device_resident(static_cast<std::int32_t>(slot));
+                        attach(slot, page);
+                        break;
+                    }
+                    case KvPageState::Device: {
+                        token_table_host_[page] = slot_of_[page];
+                        touch(static_cast<std::uint32_t>(slot_of_[page]));
+                        break;
+                    }
+                    case KvPageState::Host: {
+                        const std::uint32_t slot = acquire_slot(stream);
+                        restore_into(slot, page, stream);
+                        break;
+                    }
                 }
-                case KvPageState::Device: {
-                    token_table_host_[page] = slot_of_[page];
-                    touch(static_cast<std::uint32_t>(slot_of_[page]));
-                    break;
-                }
-                case KvPageState::Host: {
-                    const std::uint32_t slot = acquire_slot(stream);
-                    restore_into(slot, page, stream);
-                    break;
-                }
+                mutated = true;
             }
+            upload_table(stream);
+            validate_invariants();
+        } catch (...) {
+            // A failure before any page transition leaves the cache consistent; a failure after
+            // one can leave a half-applied span, so refuse later operations until reset().
+            poisoned_ = poisoned_ || mutated;
+            throw;
         }
-        upload_table(stream);
-        validate_invariants();
     }
 
     void ensure_attention_pages(std::span<const std::uint32_t> pages, cudaStream_t stream) {
+        require_usable();
         require_stream(stream);
-        for (const std::uint32_t page : pages) {
-            require_logical(page);
-            switch (state_[page]) {
-                case KvPageState::Unwritten: {
-                    throw std::logic_error("QSA page cache attention requested an unwritten page");
+        bool mutated = false;
+        try {
+            for (const std::uint32_t page : pages) {
+                require_logical(page);
+                switch (state_[page]) {
+                    case KvPageState::Unwritten: {
+                        throw std::logic_error("QSA page cache attention requested an unwritten page");
+                    }
+                    case KvPageState::Device: {
+                        token_table_host_[page] = slot_of_[page];
+                        touch(static_cast<std::uint32_t>(slot_of_[page]));
+                        break;
+                    }
+                    case KvPageState::Host: {
+                        const std::uint32_t slot = acquire_slot(stream);
+                        restore_into(slot, page, stream);
+                        break;
+                    }
                 }
-                case KvPageState::Device: {
-                    token_table_host_[page] = slot_of_[page];
-                    touch(static_cast<std::uint32_t>(slot_of_[page]));
-                    break;
-                }
-                case KvPageState::Host: {
-                    const std::uint32_t slot = acquire_slot(stream);
-                    restore_into(slot, page, stream);
-                    break;
-                }
+                mutated = true;
             }
+            upload_table(stream);
+            validate_invariants();
+        } catch (...) {
+            poisoned_ = poisoned_ || mutated;
+            throw;
         }
-        upload_table(stream);
-        validate_invariants();
     }
 
+    // Test-only drain helper. Production paging evicts through `acquire_slot`; this keeps the
+    // page-cache unit tests able to exercise the host slab without reaching into the slot policy.
     void spill_unpinned(cudaStream_t stream) {
+        require_usable();
         require_stream(stream);
         bool changed = false;
         for (std::uint32_t slot = 0; slot < device_pages_; ++slot) {
@@ -212,6 +233,7 @@ public:
         restore_count_ = 0;
         upload_table(stream);
         validate_invariants();
+        poisoned_ = false;
     }
 
     [[nodiscard]] KvPageState state(std::uint32_t logical_page) const {
@@ -295,9 +317,14 @@ private:
 
     static PoolPlan make_pool_plan(std::int32_t head_dim, std::int32_t kv_heads,
                                    std::uint32_t logical_pages, std::uint32_t device_pages) {
+        if (logical_pages == 0 || device_pages == 0 || device_pages > logical_pages) {
+            throw std::invalid_argument("QSA page cache geometry must be positive");
+        }
         PagedKVPoolSpec spec;
         spec.page_group_count      = device_pages;
-        spec.logical_page_capacity = logical_pages;
+        // The cache owns the logical->slot token table, so the pool's own block table is unused.
+        // Size it to the device extent instead of duplicating the logical-page table.
+        spec.logical_page_capacity = device_pages;
         spec.table_rows            = 1;
         spec.plane_order           = PagedKVPlaneOrder::PageMajor;
         spec.planes.push_back(
@@ -348,6 +375,15 @@ private:
     void require_stream(cudaStream_t stream) const {
         if (stream != stream_) {
             throw std::logic_error("QSA page cache operation used a different stream");
+        }
+    }
+
+    // A failed page transition can leave the slot/table state half-updated. Refuse every later
+    // page operation until the owner discards the request with reset().
+    void require_usable() const {
+        if (poisoned_) {
+            throw std::logic_error(
+                "QSA page cache is poisoned by a failed page transition; reset() is required");
         }
     }
 
@@ -447,6 +483,7 @@ private:
     std::uint32_t logical_pages_  = 0;
     std::uint32_t device_pages_   = 0;
     cudaStream_t stream_          = nullptr;
+    bool poisoned_                = false;
     std::int32_t pinned_tail_     = -1;
     std::uint64_t spill_count_    = 0;
     std::uint64_t restore_count_  = 0;
