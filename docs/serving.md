@@ -75,7 +75,7 @@ instance. A family with `--host-cache-mib 0` or without `--prefix-cache` keeps o
 tier, so cross-instance manifest restore is unavailable.
 
 `--kv-disk-cache FILE` opts the same pool into persisting that shared host tier to a single image
-file, so a restarted process can restore prefix manifests without recomputing them. It requires
+file, so a restarted process can restore prefix manifests and host page payloads without recomputing them. It requires
 `--prefix-cache`, a nonzero `--host-cache-mib`, and `--groups >= 2`; the single-Engine path keeps
 its private host slab pool and rejects the flag. The image stores deduplicated full page payloads
 plus per-manifest page references, is keyed to the artifact, TP width, KV dtype/group, RoPE
@@ -689,7 +689,7 @@ curl http://127.0.0.1:8080/v1/models \
 | `--no-prefix-reuse` | disable compatible-prefix caching | prefix reuse on |
 | `--prefix-cache` | enable the hybrid content-addressed prefix cache (block-granular KV reuse plus GDN state snapshots; device tier, optionally backed by pinned host RAM) | off |
 | `--host-cache-mib N` | pinned host RAM for the prefix-cache pool; only used with `--prefix-cache`; `0` is device-only | `0` |
-| `--kv-disk-cache FILE` | persist the shared host tier's prefix manifests to one atomic image and restore on startup; requires `--groups >= 2`, `--prefix-cache`, and a nonzero `--host-cache-mib` | off |
+| `--kv-disk-cache FILE` | persist the shared host tier's prefix manifests and host page payloads to one atomic image and restore on startup; requires `--groups >= 2`, `--prefix-cache`, and a nonzero `--host-cache-mib` | off |
 | `--kv-disk-cache-mib N` | per-image byte cap for the disk prefix-cache image; `0` uses the host tier budget | `8192` |
 | `--kv-disk-cache-interval-ms N` | periodic disk-image save interval; `0` saves only on graceful shutdown | `300000` |
 | `--no-thinking` | disable thinking by default | thinking on |

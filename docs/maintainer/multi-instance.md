@@ -16,7 +16,7 @@
 - KV 只有两级：每 Engine 私有的 device KV，以及启用 host tier 时进程共享的 pinned host
   prefix-KV。host tier 只保存完整 64-token prefix block 和 snapshot，不是所有活跃请求的 KV；
   默认没有磁盘 KV tier、KV offload 或全局活跃 KV 池。可选的 `--kv-disk-cache` 只把该共享
-  host tier 的 manifest 镜像落盘，默认关闭。artifact mmap 是权重，不属于 KV 缓存。
+  host tier 的 prefix manifests 和 host page payloads 落盘，默认关闭。artifact mmap 是权重，不属于 KV 缓存。
 - 前端只有一个 OpenAI/Anthropic 入口；`EnginePool` 是所有请求唯一的 admission 队列。
 
 非目标：多进程/多机、运行中抢占或迁移、运行期改变组数或卡数、同进程混合 TP 宽度、TP8。
@@ -344,6 +344,10 @@ Prometheus 输出不增加任何 instance 行，单组文本输出与之前一�
   分配一次、两个 Engine 共享同一 `SharedModel`；跨实例 manifest 恢复与冷启动的 greedy 逐
   token 一致；`pool round2 reused=8128/8128`；16 个排队请求在全局队列中的 FIFO/aging/取消
   行为通过；2×TP1 的跨实例 MTP 通过。
+- P2-A 磁盘镜像端到端（2026-12-04，2×V100-SXM2-32GB，NVFP4 artifact）通过：冷请求
+  `prompt_tokens=1393`、`cached_tokens=0`、TTFT `1467 ms`；优雅退出保存 `1 manifests, 17 pages,
+  179 MiB`；重启恢复 `1 manifests, 17 pages, 0 skipped`；warm 请求 `cached_tokens=1024`、
+  `reuse=block_snapshot`、TTFT `560 ms`，输出与冷请求一致。
 - `ninfer_qwen3_8_27b_v100x2_concurrent_prefix_real_test` 通过（89.11 s）：1×TP2 四 lane
   并发共享同一前缀时，每个 lane 的 greedy 答案与该 lane 的单 lane reference 完全一致，且
   多 lane 批处理可复现。该模型与 prompt 下 reference 本身收敛为同一答案，因此测试只在
@@ -405,5 +409,5 @@ MTP acceptance、queue wait、free KV pages、host tier 实际分配量，以及
 - 一个实例段错误会带走整个进程；单进程多实例不提供进程级隔离。需要隔离时按“一实例一进程”部署。
 - Vision 的 device 权重仍按实例私有，每个实例各持一份。
 - KV 只有 device KV 和 pinned host prefix-KV 两级；没有通用磁盘 KV tier、KV offload 或全局
-  活跃 KV 池。可选的 `--kv-disk-cache` 只持久化共享 host tier 的 prefix manifest 镜像，默认关闭。
+  活跃 KV 池。可选的 `--kv-disk-cache` 只持久化共享 host tier 的 prefix manifests 和 host page payloads，默认关闭。
 - 运行时不能改变组数、每实例 lane 数或 host tier 预算。

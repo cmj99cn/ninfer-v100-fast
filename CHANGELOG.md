@@ -165,8 +165,8 @@ shared host prefix cache.
 
 ### Performance
 
-- MTP-3 decode (262144 context, INT8 KV, f16embed artifact): 104.7 / 98.9 /
-  109.6 / 98.1 tok/s at 502 / 3.7K / 15K / 59K occupied context; the standard
+- MTP-3 decode (262144 context, INT8 KV, f16embed artifact, since removed): 104.7 /
+  98.9 / 109.6 / 98.1 tok/s at 502 / 3.7K / 15K / 59K occupied context; the standard
   artifact scores 103.1 / 102.4 / 112.6 / 97.7.
 - Cold prefill (2048-token CLI): 1826 tok/s, matching the BF16 baseline of 1825
   (1522 before the FP16 fix).

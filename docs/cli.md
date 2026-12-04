@@ -181,6 +181,9 @@ rejected by `ninfer`.
 | `--vision` | enable image/video input and load Vision GPU allocations | off |
 | `--prefix-cache` | enable the hybrid content-addressed prefix cache (block-granular KV reuse plus GDN state snapshots; device tier, optionally host-backed) | off |
 | `--host-cache-mib N` | pinned host RAM for the prefix-cache pool; implies `--prefix-cache`; `0` keeps the cache device-only | `0` |
+| `--kv-disk-cache FILE` (serve only) | persist the shared host tier's prefix manifests and host page payloads to one atomic image and restore on startup; requires `--groups >= 2`, `--prefix-cache`, and a nonzero `--host-cache-mib` | off |
+| `--kv-disk-cache-mib N` (serve only) | per-image byte cap for the disk prefix-cache image; `0` uses the host tier budget | `8192` |
+| `--kv-disk-cache-interval-ms N` (serve only) | periodic disk-image save interval; `0` saves only on graceful shutdown | `300000` |
 | `--exit-on-engine-failure` / `--no-exit-on-engine-failure` (serve only) | after a fatal shared execution-unit failure, exit for a supervisor restart or stay up and only remove the failed instance from routing; default exits a single-Engine server and keeps a pool up | auto |
 | `--cuda-graph` / `--no-cuda-graph` | force CUDA Graph capture on/off | off at `--tp > 1`, on at `--tp 1` |
 | `--no-thinking` | disable thinking in prompt rendering | thinking on |
