@@ -167,6 +167,139 @@ __global__ void sparse_gqa_kernel(const A* query, const A* output_gate,
     }
 }
 
+// INT8-G64 variant of the same schedule. Every cached K/V element is decoded as
+// float(code) * float(scale[d/64]); the score/softmax/gate math and reduction order are identical
+// to the BF16/FP16 kernel. No Hadamard rotation, no requantization.
+template <class A>
+__global__ void sparse_gqa_i8_kernel(const A* query, const A* output_gate,
+                                     const int* positions, const int* valid_columns,
+                                     const int* table_rows, int tokens, int batch, int axes,
+                                     int head_dim, int q_heads, int kv_heads,
+                                     const int* page_table, int logical_pages,
+                                     const std::int8_t* k_pages, const __half* k_scales,
+                                     const std::int8_t* v_pages, const __half* v_scales,
+                                     const int* selection, const int* counts, A* out) {
+    __shared__ float reduce[256];
+    __shared__ float probabilities[4 * kQsaSelectionCapacity + 3];
+    __shared__ std::int64_t cache_offsets[4 * kQsaSelectionCapacity + 3];
+
+    const int index = blockIdx.x;
+    const int h     = index % q_heads;
+    const int t     = (index / q_heads) % tokens;
+    const int b     = index / (q_heads * tokens);
+    const int columns = valid_columns == nullptr ? tokens : valid_columns[b];
+    const std::int64_t output_base =
+        head_dim * (h + static_cast<std::int64_t>(q_heads) *
+                            (t + static_cast<std::int64_t>(tokens) * b));
+
+    if (t >= columns) {
+        for (int d = threadIdx.x; d < head_dim; d += blockDim.x) {
+            out[output_base + d] = QsaAct<A>::from_float(0.0F);
+        }
+        return;
+    }
+
+    const int position = qsa_row_position(positions, t, b, batch, axes);
+    const int complete = (position + 1) / kQsaIndexCompress;
+    const int count    = counts[t + tokens * b];
+    const int tail     = position + 1 - 4 * complete;
+    const int count_j  = 4 * count + tail;
+    const int selection_base = 512 * (t + tokens * b);
+    const int group          = q_heads / kv_heads;
+    const int kv_head        = h / group;
+    const float scale        = 1.0F / sqrtf(static_cast<float>(head_dim));
+    const int table_row      = table_rows[b];
+
+    if (count_j == 0) {
+        for (int d = threadIdx.x; d < head_dim; d += blockDim.x) {
+            out[output_base + d] = QsaAct<A>::from_float(0.0F);
+        }
+        return;
+    }
+
+    const auto token_of = [&](int j) {
+        if (j < 4 * count) {
+            return 4 * selection[selection_base + j / 4] + j % 4;
+        }
+        return 4 * complete + (j - 4 * count);
+    };
+    const auto key_offset = [&](int token) {
+        const int page     = token / kQsaTokenPageSize;
+        const int row      = token % kQsaTokenPageSize;
+        const int physical = page_table[static_cast<std::int64_t>(page) +
+                                        static_cast<std::int64_t>(logical_pages) * table_row];
+        return head_dim * (static_cast<std::int64_t>(row) +
+                           kQsaTokenPageSize * (static_cast<std::int64_t>(kv_head) +
+                                                static_cast<std::int64_t>(kv_heads) * physical));
+    };
+
+    for (int j = threadIdx.x; j < count_j; j += blockDim.x) {
+        cache_offsets[j] = key_offset(token_of(j));
+    }
+    __syncthreads();
+
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int warps = blockDim.x >> 5;
+    for (int j = warp; j < count_j; j += warps) {
+        const std::int64_t cache_base = cache_offsets[j];
+        const std::int64_t scale_base = cache_base / detail::kQsaKvQuantGroup;
+        float partial[kScoreWarpLanes];
+#pragma unroll
+        for (int k = 0; k < kScoreWarpLanes; ++k) {
+            const int d = lane + 32 * k;
+            partial[k] = QsaAct<A>::to_float(query[output_base + d]) *
+                         detail::qsa_int8_decode(k_pages[cache_base + d],
+                                                 k_scales[scale_base + d / detail::kQsaKvQuantGroup]);
+        }
+        partial[0] += partial[4];
+        partial[1] += partial[5];
+        partial[2] += partial[6];
+        partial[3] += partial[7];
+        partial[0] += partial[2];
+        partial[1] += partial[3];
+        float total = partial[0] + partial[1];
+        total += __shfl_down_sync(0xffffffffU, total, 16);
+        total += __shfl_down_sync(0xffffffffU, total, 8);
+        total += __shfl_down_sync(0xffffffffU, total, 4);
+        total += __shfl_down_sync(0xffffffffU, total, 2);
+        total += __shfl_down_sync(0xffffffffU, total, 1);
+        if (lane == 0) { probabilities[j] = total * scale; }
+    }
+    __syncthreads();
+
+    float maximum = -INFINITY;
+    for (int j = threadIdx.x; j < count_j; j += blockDim.x) {
+        maximum = fmaxf(maximum, probabilities[j]);
+    }
+    maximum = block_reduce_max(reduce, maximum);
+
+    float sum = 0.0F;
+    for (int j = threadIdx.x; j < count_j; j += blockDim.x) {
+        probabilities[j] = expf(probabilities[j] - maximum);
+        sum += probabilities[j];
+    }
+    const float denominator = block_reduce_sum(reduce, sum);
+    for (int j = threadIdx.x; j < count_j; j += blockDim.x) {
+        probabilities[j] = probabilities[j] / denominator;
+    }
+    __syncthreads();
+
+    for (int d = threadIdx.x; d < head_dim; d += blockDim.x) {
+        float attention = 0.0F;
+        for (int j = 0; j < count_j; ++j) {
+            const std::int64_t cache_base = cache_offsets[j];
+            const std::int64_t scale_base = cache_base / detail::kQsaKvQuantGroup;
+            attention += probabilities[j] *
+                         detail::qsa_int8_decode(v_pages[cache_base + d],
+                                                 v_scales[scale_base + d / detail::kQsaKvQuantGroup]);
+        }
+        const float gate = QsaAct<A>::to_float(output_gate[output_base + d]);
+        const float sigmoid = 1.0F / (1.0F + expf(-gate));
+        out[output_base + d] = QsaAct<A>::from_float(attention * sigmoid);
+    }
+}
+
 } // namespace
 
 void qsa_sparse_gqa(const Tensor& query, const Tensor& output_gate, const QsaCacheView& cache,
@@ -182,8 +315,22 @@ void qsa_sparse_gqa(const Tensor& query, const Tensor& output_gate, const QsaCac
     qsa_require(qsa_is_activation(query.dtype), "query must be BF16 or FP16");
     qsa_require(output_gate.dtype == query.dtype, "output_gate dtype must match query");
     qsa_require(out.dtype == query.dtype, "out dtype must match query");
-    qsa_require_dtype(cache.k_pages, DType::BF16, "key cache must be BF16");
-    qsa_require_dtype(cache.v_pages, DType::FP16, "value cache must be FP16");
+    qsa_require(cache.storage == QsaKvStorage::Bf16Fp16 ||
+                    cache.storage == QsaKvStorage::Int8Group64,
+                "invalid main K/V storage selector");
+    const bool int8_kv = cache.storage == QsaKvStorage::Int8Group64;
+    if (int8_kv) {
+        qsa_require(cache.quant_group == detail::kQsaKvQuantGroup,
+                    "INT8 K/V storage requires quant_group 64");
+        qsa_require_dtype(cache.k_pages, DType::I8, "INT8 key cache must be I8");
+        qsa_require_dtype(cache.v_pages, DType::I8, "INT8 value cache must be I8");
+        qsa_require_dtype(cache.k_scale_pages, DType::FP16, "INT8 key scales must be FP16");
+        qsa_require_dtype(cache.v_scale_pages, DType::FP16, "INT8 value scales must be FP16");
+    } else {
+        qsa_require(cache.quant_group == 0, "BF16/FP16 K/V storage requires quant_group 0");
+        qsa_require_dtype(cache.k_pages, DType::BF16, "key cache must be BF16");
+        qsa_require_dtype(cache.v_pages, DType::FP16, "value cache must be FP16");
+    }
     qsa_require_dtype(cache.token_page_table, DType::I32, "token page table must be I32");
     qsa_require_dtype(batch.positions, DType::I32, "positions must be I32");
     qsa_require_dtype(batch.table_rows, DType::I32, "table_rows must be I32");
@@ -211,6 +358,23 @@ void qsa_sparse_gqa(const Tensor& query, const Tensor& output_gate, const QsaCac
     qsa_require(cache.v_pages.ne[0] == head_dim &&
                     cache.v_pages.ne[1] == kQsaTokenPageSize && cache.v_pages.ne[2] == kv_heads,
                 "value cache plane shape mismatch");
+    if (int8_kv) {
+        const std::int32_t groups = head_dim / detail::kQsaKvQuantGroup;
+        qsa_require(head_dim % detail::kQsaKvQuantGroup == 0,
+                    "INT8 K/V storage requires head_dim divisible by 64");
+        qsa_require(cache.k_pages.ne[3] == cache.v_pages.ne[3],
+                    "INT8 K/V planes must share a physical page extent");
+        qsa_require(cache.k_scale_pages.ne[0] == groups &&
+                        cache.k_scale_pages.ne[1] == kQsaTokenPageSize &&
+                        cache.k_scale_pages.ne[2] == kv_heads &&
+                        cache.k_scale_pages.ne[3] == cache.k_pages.ne[3],
+                    "key scale plane shape mismatch");
+        qsa_require(cache.v_scale_pages.ne[0] == groups &&
+                        cache.v_scale_pages.ne[1] == kQsaTokenPageSize &&
+                        cache.v_scale_pages.ne[2] == kv_heads &&
+                        cache.v_scale_pages.ne[3] == cache.v_pages.ne[3],
+                    "value scale plane shape mismatch");
+    }
     qsa_require(selected.selection.ne[0] == kQsaSelectionCapacity &&
                     selected.selection.ne[1] == tokens && selected.selection.ne[2] == batch_sz,
                 "selection must be [512,T,B]");
@@ -233,6 +397,10 @@ void qsa_sparse_gqa(const Tensor& query, const Tensor& output_gate, const QsaCac
     qsa_require_contiguous(out, "out must be contiguous");
     qsa_require_contiguous(cache.k_pages, "key cache must be contiguous");
     qsa_require_contiguous(cache.v_pages, "value cache must be contiguous");
+    if (int8_kv) {
+        qsa_require_contiguous(cache.k_scale_pages, "key scale cache must be contiguous");
+        qsa_require_contiguous(cache.v_scale_pages, "value scale cache must be contiguous");
+    }
     qsa_require_contiguous(cache.token_page_table, "token page table must be contiguous");
     qsa_require_contiguous(batch.positions, "positions must be contiguous");
     qsa_require_contiguous(batch.table_rows, "table_rows must be contiguous");
@@ -250,25 +418,46 @@ void qsa_sparse_gqa(const Tensor& query, const Tensor& output_gate, const QsaCac
                                     : nullptr;
     const auto* table_rows = static_cast<const int*>(batch.table_rows.data);
     const auto* token_page_table = static_cast<const int*>(cache.token_page_table.data);
-    const auto* k_pages = static_cast<const __nv_bfloat16*>(cache.k_pages.data);
-    const auto* v_pages = static_cast<const __half*>(cache.v_pages.data);
+    const auto* k_pages = static_cast<const __nv_bfloat16*>(int8_kv ? nullptr : cache.k_pages.data);
+    const auto* v_pages = static_cast<const __half*>(int8_kv ? nullptr : cache.v_pages.data);
+    const auto* k_codes = static_cast<const std::int8_t*>(int8_kv ? cache.k_pages.data : nullptr);
+    const auto* v_codes = static_cast<const std::int8_t*>(int8_kv ? cache.v_pages.data : nullptr);
+    const auto* k_scales = static_cast<const __half*>(int8_kv ? cache.k_scale_pages.data : nullptr);
+    const auto* v_scales = static_cast<const __half*>(int8_kv ? cache.v_scale_pages.data : nullptr);
     const auto* selection = static_cast<const int*>(selected.selection.data);
     const auto* count_values = static_cast<const int*>(selected.counts.data);
     if (query.dtype == DType::FP16) {
-        sparse_gqa_kernel<__half><<<static_cast<unsigned>(grid), 256, 0, stream>>>(
-            static_cast<const __half*>(query.data),
-            static_cast<const __half*>(output_gate.data), positions, valid_columns, table_rows,
-            tokens, batch_sz, batch.positions.ne[1], head_dim, q_heads, kv_heads, token_page_table,
-            cache.token_page_table.ne[0], k_pages, v_pages, selection, count_values,
-            static_cast<__half*>(out.data));
+        if (int8_kv) {
+            sparse_gqa_i8_kernel<__half><<<static_cast<unsigned>(grid), 256, 0, stream>>>(
+                static_cast<const __half*>(query.data),
+                static_cast<const __half*>(output_gate.data), positions, valid_columns, table_rows,
+                tokens, batch_sz, batch.positions.ne[1], head_dim, q_heads, kv_heads,
+                token_page_table, cache.token_page_table.ne[0], k_codes, k_scales, v_codes,
+                v_scales, selection, count_values, static_cast<__half*>(out.data));
+        } else {
+            sparse_gqa_kernel<__half><<<static_cast<unsigned>(grid), 256, 0, stream>>>(
+                static_cast<const __half*>(query.data),
+                static_cast<const __half*>(output_gate.data), positions, valid_columns,
+                table_rows, tokens, batch_sz, batch.positions.ne[1], head_dim, q_heads, kv_heads,
+                token_page_table, cache.token_page_table.ne[0], k_pages, v_pages, selection,
+                count_values, static_cast<__half*>(out.data));
+        }
     } else {
-        sparse_gqa_kernel<__nv_bfloat16><<<static_cast<unsigned>(grid), 256, 0, stream>>>(
-            static_cast<const __nv_bfloat16*>(query.data),
-            static_cast<const __nv_bfloat16*>(output_gate.data), positions, valid_columns,
-            table_rows, tokens, batch_sz, batch.positions.ne[1], head_dim, q_heads, kv_heads,
-            token_page_table, cache.token_page_table.ne[0], k_pages, v_pages, selection,
-            count_values,
-            static_cast<__nv_bfloat16*>(out.data));
+        if (int8_kv) {
+            sparse_gqa_i8_kernel<__nv_bfloat16><<<static_cast<unsigned>(grid), 256, 0, stream>>>(
+                static_cast<const __nv_bfloat16*>(query.data),
+                static_cast<const __nv_bfloat16*>(output_gate.data), positions, valid_columns,
+                table_rows, tokens, batch_sz, batch.positions.ne[1], head_dim, q_heads, kv_heads,
+                token_page_table, cache.token_page_table.ne[0], k_codes, k_scales, v_codes,
+                v_scales, selection, count_values, static_cast<__nv_bfloat16*>(out.data));
+        } else {
+            sparse_gqa_kernel<__nv_bfloat16><<<static_cast<unsigned>(grid), 256, 0, stream>>>(
+                static_cast<const __nv_bfloat16*>(query.data),
+                static_cast<const __nv_bfloat16*>(output_gate.data), positions, valid_columns,
+                table_rows, tokens, batch_sz, batch.positions.ne[1], head_dim, q_heads, kv_heads,
+                token_page_table, cache.token_page_table.ne[0], k_pages, v_pages, selection,
+                count_values, static_cast<__nv_bfloat16*>(out.data));
+        }
     }
     CUDA_CHECK(cudaGetLastError());
 }

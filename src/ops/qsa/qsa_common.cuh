@@ -12,6 +12,36 @@
 
 namespace ninfer::ops::detail {
 
+// QSA INT8 KV codec: one signed 8-bit code per feature and one FP16 scale per contiguous
+// 64-feature group. The codec is the same fused INT8-G64 boundary the text KV cache uses:
+// scale = FP16_RNE(absmax / 127), code = clamp(RNE(x / represented_scale), -127, 127), and a zero
+// scale stores zero codes. There is no Hadamard rotation on this path.
+inline constexpr std::int32_t kQsaKvQuantGroup = 64;
+
+__device__ __forceinline__ float qsa_int8_scale_value(float absmax) {
+    return absmax > 0.0F ? absmax / 127.0F : 0.0F;
+}
+
+__device__ __forceinline__ __half qsa_int8_scale(float absmax) {
+    return __float2half_rn(qsa_int8_scale_value(absmax));
+}
+
+__device__ __forceinline__ float qsa_int8_inverse_scale(__half scale) {
+    const float represented = __half2float(scale);
+    return represented > 0.0F ? 1.0F / represented : 0.0F;
+}
+
+__device__ __forceinline__ std::int8_t qsa_int8_code(float x, float inverse_scale) {
+    if (inverse_scale == 0.0F) { return static_cast<std::int8_t>(0); }
+    int q = __float2int_rn(x * inverse_scale);
+    q     = max(-127, min(127, q));
+    return static_cast<std::int8_t>(q);
+}
+
+__device__ __forceinline__ float qsa_int8_decode(std::int8_t code, __half scale) {
+    return static_cast<float>(code) * __half2float(scale);
+}
+
 inline void qsa_require(bool condition, const char* message) {
     if (!condition) { throw std::invalid_argument(std::string("qsa: ") + message); }
 }

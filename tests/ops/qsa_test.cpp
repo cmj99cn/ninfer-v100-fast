@@ -72,6 +72,53 @@ std::vector<std::uint16_t> integer_inputs(std::size_t count, std::uint32_t seed)
     return bits;
 }
 
+std::int8_t int8_code_input(std::size_t i, std::uint32_t seed) {
+    const int v = static_cast<int>((i * 2654435761U + seed) % 255U) - 127;
+    return static_cast<std::int8_t>(std::max(-127, std::min(127, v)));
+}
+
+// Independent replication of the INT8-G64 codec: FP16_RNE(absmax/127), then
+// clamp(RNE(x / represented_scale), -127, 127), and zero codes for a zero scale.
+std::vector<std::int8_t> quantize_groups(const std::vector<double>& values,
+                                         std::int32_t group,
+                                         std::vector<std::uint16_t>& scales) {
+    const std::size_t groups = values.size() / static_cast<std::size_t>(group);
+    std::vector<std::int8_t> codes(values.size());
+    scales.assign(groups, 0);
+    for (std::size_t g = 0; g < groups; ++g) {
+        float absmax = 0.0F;
+        for (std::int32_t d = 0; d < group; ++d) {
+            const float value =
+                std::fabs(static_cast<float>(values[g * static_cast<std::size_t>(group) + d]));
+            absmax = std::max(absmax, value);
+        }
+        const std::uint16_t scale_bits = f32_to_f16(absmax > 0.0F ? absmax / 127.0F : 0.0F);
+        const float represented = f16_to_f32(scale_bits);
+        const float inverse = represented > 0.0F ? 1.0F / represented : 0.0F;
+        scales[g] = scale_bits;
+        for (std::int32_t d = 0; d < group; ++d) {
+            int q = 0;
+            if (inverse != 0.0F) {
+                q = static_cast<int>(std::nearbyint(
+                    static_cast<float>(values[g * static_cast<std::size_t>(group) + d]) * inverse));
+                q = std::max(-127, std::min(127, q));
+            }
+            codes[g * static_cast<std::size_t>(group) + d] = static_cast<std::int8_t>(q);
+        }
+    }
+    return codes;
+}
+
+std::size_t i8_scale_index(std::int32_t d, std::int32_t row, std::int32_t h,
+                           std::int32_t physical, std::int32_t groups, std::int32_t kv_heads) {
+    return static_cast<std::size_t>(d / 64) +
+           static_cast<std::size_t>(groups) *
+               (static_cast<std::size_t>(row) +
+                static_cast<std::size_t>(kQsaTokenPageSize) *
+                    (static_cast<std::size_t>(h) +
+                     static_cast<std::size_t>(kv_heads) * static_cast<std::size_t>(physical)));
+}
+
 std::vector<double> rmsnorm(const std::vector<double>& x, const std::vector<double>& gain,
                             std::int32_t dim) {
     double sum = 0.0;
@@ -419,6 +466,298 @@ int run_prepare(const PrepareCase& c, cudaStream_t stream, WorkspaceArena& arena
     return failures;
 }
 
+int run_prepare_i8(const PrepareCase& c, cudaStream_t stream, WorkspaceArena& arena) {
+    const std::size_t query_count = static_cast<std::size_t>(kHeadDim) * kQHeads * c.T * c.B;
+    const std::size_t index_query_count =
+        static_cast<std::size_t>(kIndexDim) * kIndexHeads * c.T * c.B;
+    const std::size_t kv_count =
+        static_cast<std::size_t>(kHeadDim) * kQsaTokenPageSize * kKvHeads * c.physical_pages;
+    const std::size_t index_count =
+        static_cast<std::size_t>(kIndexDim) * kQsaIndexBlockPageSize * c.index_pages;
+    const std::size_t record_count = static_cast<std::size_t>(kIndexDim) * c.record_width * c.B;
+    const std::int32_t groups = kHeadDim / 64;
+
+    std::vector<std::int8_t> ref_k(kv_count, std::int8_t(-128));
+    std::vector<std::int8_t> ref_v(kv_count, std::int8_t(-128));
+    std::vector<std::uint16_t> ref_k_scale(kv_count, 0x7e00);
+    std::vector<std::uint16_t> ref_v_scale(kv_count, 0x7e00);
+    std::vector<double> ref_query(query_count, act_double(kSentinelBf16, c.activation));
+    std::vector<double> ref_index_query(index_query_count,
+                                       act_double(kSentinelBf16, c.activation));
+    std::vector<double> ref_index(index_count, bf16_double(kSentinelBf16));
+    std::vector<std::uint16_t> ref_records(record_count, kSentinelBf16);
+    std::vector<std::int32_t> ref_rope(3 * c.record_width * c.B, kSentinelI32);
+    std::vector<std::int32_t> ref_base(c.B, kSentinelI32);
+
+    for (std::int32_t b = 0; b < c.B; ++b) {
+        const std::int32_t F = c.positions[static_cast<std::size_t>(b)];
+        const std::int32_t n = c.valid[static_cast<std::size_t>(b)];
+        const std::int32_t table_row = c.table_rows[static_cast<std::size_t>(b)];
+
+        for (std::int32_t t = 0; t < n; ++t) {
+            std::array<double, 3> rho{};
+            for (std::int32_t axis = 0; axis < 3; ++axis) {
+                const std::int32_t a = c.axes == 1 ? 0 : axis;
+                rho[static_cast<std::size_t>(axis)] =
+                    c.positions[static_cast<std::size_t>((t * c.axes + a) * c.B + b)];
+            }
+            for (std::int32_t h = 0; h < kQHeads; ++h) {
+                std::vector<double> head(static_cast<std::size_t>(kHeadDim));
+                for (std::int32_t d = 0; d < kHeadDim; ++d) {
+                    head[static_cast<std::size_t>(d)] =
+                        act_double(c.proj_query[static_cast<std::size_t>(
+                                       d + static_cast<std::size_t>(kHeadDim) *
+                                               (h + static_cast<std::size_t>(kQHeads) *
+                                                        (t + c.T * b)))],
+                                   c.activation);
+                }
+                const std::vector<double> rotated =
+                    rotate(rmsnorm(head, gain_vector(c.norm_query), kHeadDim), rho, kHeadDim);
+                for (std::int32_t d = 0; d < kHeadDim; ++d) {
+                    ref_query[static_cast<std::size_t>(d2i(d, h, t, b, kHeadDim, kQHeads, c.T, c.B))] =
+                        act_double(act_bits(rotated[static_cast<std::size_t>(d)], c.activation),
+                                   c.activation);
+                }
+            }
+            for (std::int32_t h = 0; h < kIndexHeads; ++h) {
+                std::vector<double> head(static_cast<std::size_t>(kIndexDim));
+                for (std::int32_t d = 0; d < kIndexDim; ++d) {
+                    head[static_cast<std::size_t>(d)] =
+                        act_double(c.proj_index_query[static_cast<std::size_t>(
+                                       d + static_cast<std::size_t>(kIndexDim) *
+                                               (h + static_cast<std::size_t>(kIndexHeads) *
+                                                        (t + c.T * b)))],
+                                   c.activation);
+                }
+                const std::vector<double> rotated = rotate(
+                    rmsnorm(head, gain_vector(c.norm_index_query), kIndexDim), rho, kIndexDim);
+                for (std::int32_t d = 0; d < kIndexDim; ++d) {
+                    ref_index_query[static_cast<std::size_t>(
+                        d2i(d, h, t, b, kIndexDim, kIndexHeads, c.T, c.B))] =
+                        act_double(act_bits(rotated[static_cast<std::size_t>(d)], c.activation),
+                                   c.activation);
+                }
+            }
+            for (std::int32_t h = 0; h < kKvHeads; ++h) {
+                std::vector<double> key(static_cast<std::size_t>(kHeadDim));
+                std::vector<double> value(static_cast<std::size_t>(kHeadDim));
+                for (std::int32_t d = 0; d < kHeadDim; ++d) {
+                    key[static_cast<std::size_t>(d)] =
+                        act_double(c.proj_key[static_cast<std::size_t>(
+                                       d + static_cast<std::size_t>(kHeadDim) *
+                                               (h + static_cast<std::size_t>(kKvHeads) *
+                                                        (t + c.T * b)))],
+                                   c.activation);
+                    value[static_cast<std::size_t>(d)] =
+                        act_double(c.proj_value[static_cast<std::size_t>(
+                                       d + static_cast<std::size_t>(kHeadDim) *
+                                               (h + static_cast<std::size_t>(kKvHeads) *
+                                                        (t + c.T * b)))],
+                                   c.activation);
+                }
+                const std::vector<double> rotated =
+                    rotate(rmsnorm(key, gain_vector(c.norm_key), kHeadDim), rho, kHeadDim);
+                std::vector<std::uint16_t> k_scales;
+                std::vector<std::uint16_t> v_scales;
+                const std::vector<std::int8_t> k_codes = quantize_groups(rotated, 64, k_scales);
+                const std::vector<std::int8_t> v_codes = quantize_groups(value, 64, v_scales);
+
+                const std::int32_t position = F + t;
+                const std::int32_t page = position / kQsaTokenPageSize;
+                const std::int32_t physical =
+                    c.page_table[static_cast<std::size_t>(page + c.logical_pages * table_row)];
+                const std::int32_t row = position % kQsaTokenPageSize;
+                for (std::int32_t d = 0; d < kHeadDim; ++d) {
+                    const std::size_t code_base = static_cast<std::size_t>(d) +
+                        static_cast<std::size_t>(kHeadDim) *
+                            (static_cast<std::size_t>(row) +
+                             static_cast<std::size_t>(kQsaTokenPageSize) *
+                                 (static_cast<std::size_t>(h) +
+                                  static_cast<std::size_t>(kKvHeads) *
+                                      static_cast<std::size_t>(physical)));
+                    ref_k[code_base] = k_codes[static_cast<std::size_t>(d)];
+                    ref_v[code_base] = v_codes[static_cast<std::size_t>(d)];
+                    ref_k_scale[i8_scale_index(d, row, h, physical, groups, kKvHeads)] =
+                        k_scales[static_cast<std::size_t>(d / 64)];
+                    ref_v_scale[i8_scale_index(d, row, h, physical, groups, kKvHeads)] =
+                        v_scales[static_cast<std::size_t>(d / 64)];
+                }
+            }
+            for (std::int32_t d = 0; d < kIndexDim; ++d) {
+                ref_records[static_cast<std::size_t>(
+                    d + static_cast<std::size_t>(kIndexDim) * (static_cast<std::size_t>(t) +
+                                                                static_cast<std::size_t>(c.record_width) * b))] =
+                    double_bf16(act_double(
+                        c.proj_index_key[static_cast<std::size_t>(
+                            d + static_cast<std::size_t>(kIndexDim) *
+                                (static_cast<std::size_t>(t) + static_cast<std::size_t>(c.T) * b))],
+                        c.activation));
+            }
+            for (std::int32_t axis = 0; axis < 3; ++axis) {
+                const std::int32_t a = c.axes == 1 ? 0 : axis;
+                ref_rope[static_cast<std::size_t>(
+                    axis + 3 * (static_cast<std::size_t>(t) + static_cast<std::size_t>(c.record_width) * b))] =
+                    c.positions[static_cast<std::size_t>((t * c.axes + a) * c.B + b)];
+            }
+            ref_base[static_cast<std::size_t>(b)] = F;
+        }
+
+        const std::int32_t first_block = F / kCompress;
+        const std::int32_t end_block = (F + n) / kCompress;
+        for (std::int32_t g = first_block; g < end_block; ++g) {
+            const std::int32_t block_start = g * kCompress;
+            std::vector<double> u(static_cast<std::size_t>(kIndexDim));
+            for (std::int32_t d = 0; d < kIndexDim; ++d) {
+                double sum = 0.0;
+                for (std::int32_t c2 = 0; c2 < kCompress; ++c2) {
+                    const std::int32_t token = block_start + c2;
+                    if (token < F) {
+                        const std::int32_t column = token - (F - F % kCompress);
+                        sum += bf16_double(c.tail_keys[static_cast<std::size_t>(
+                            d + static_cast<std::size_t>(kIndexDim) *
+                                (static_cast<std::size_t>(column) + 4 * b))]);
+                    } else {
+                        const std::int32_t local = token - F;
+                        sum += act_double(c.proj_index_key[static_cast<std::size_t>(
+                            d + static_cast<std::size_t>(kIndexDim) *
+                                (static_cast<std::size_t>(local) + static_cast<std::size_t>(c.T) * b))],
+                            c.activation);
+                    }
+                }
+                u[static_cast<std::size_t>(d)] = bf16_double(double_bf16(sum / 4.0));
+            }
+            std::array<double, 3> rho_block{};
+            if (block_start < F) {
+                for (std::int32_t axis = 0; axis < 3; ++axis) {
+                    rho_block[static_cast<std::size_t>(axis)] =
+                        c.tail_rope[static_cast<std::size_t>(axis + 3 * b)];
+                }
+            } else {
+                const std::int32_t local = block_start - F;
+                for (std::int32_t axis = 0; axis < 3; ++axis) {
+                    rho_block[static_cast<std::size_t>(axis)] =
+                        c.positions[static_cast<std::size_t>((local * c.axes + axis) * c.B + b)];
+                }
+            }
+            const std::vector<double> rotated =
+                rotate(rmsnorm(u, gain_vector(c.norm_index_key), kIndexDim), rho_block, kIndexDim);
+            const std::int32_t logical_page = g / kQsaIndexBlockPageSize;
+            const std::int32_t physical =
+                c.page_table[static_cast<std::size_t>(logical_page + c.logical_pages * table_row)];
+            const std::int32_t row = g % kQsaIndexBlockPageSize;
+            for (std::int32_t d = 0; d < kIndexDim; ++d) {
+                ref_index[static_cast<std::size_t>(
+                    d + static_cast<std::size_t>(kIndexDim) *
+                        (static_cast<std::size_t>(row) +
+                         static_cast<std::size_t>(kQsaIndexBlockPageSize) *
+                             static_cast<std::size_t>(physical)))] =
+                    bf16_double(double_bf16(rotated[static_cast<std::size_t>(d)]));
+            }
+        }
+    }
+
+    DeviceBuffer d_proj_query = to_device(c.proj_query);
+    DeviceBuffer d_proj_key = to_device(c.proj_key);
+    DeviceBuffer d_proj_value = to_device(c.proj_value);
+    DeviceBuffer d_proj_index_query = to_device(c.proj_index_query);
+    DeviceBuffer d_proj_index_key = to_device(c.proj_index_key);
+    DeviceBuffer d_norm_query = to_device(c.norm_query);
+    DeviceBuffer d_norm_key = to_device(c.norm_key);
+    DeviceBuffer d_norm_index_query = to_device(c.norm_index_query);
+    DeviceBuffer d_norm_index_key = to_device(c.norm_index_key);
+    DeviceBuffer d_tail_keys = to_device(c.tail_keys);
+    DeviceBuffer d_tail_rope = to_device_i32(c.tail_rope);
+    DeviceBuffer d_positions = to_device_i32(c.positions);
+    DeviceBuffer d_valid = to_device_i32(c.valid);
+    DeviceBuffer d_table_rows = to_device_i32(c.table_rows);
+    DeviceBuffer d_page_table = to_device_i32(c.page_table);
+    DeviceBuffer d_k = to_device(ref_k);
+    DeviceBuffer d_v = to_device(ref_v);
+    DeviceBuffer d_k_scale = to_device(ref_k_scale);
+    DeviceBuffer d_v_scale = to_device(ref_v_scale);
+    DeviceBuffer d_records(static_cast<std::size_t>(record_count) * 2);
+    d_records.copy_from_host(ref_records.data(), record_count * 2);
+    DeviceBuffer d_rope(static_cast<std::size_t>(3) * c.record_width * c.B * 4);
+    d_rope.copy_from_host(ref_rope.data(), static_cast<std::size_t>(3) * c.record_width * c.B * 4);
+    DeviceBuffer d_base(static_cast<std::size_t>(c.B) * 4);
+    d_base.copy_from_host(ref_base.data(), static_cast<std::size_t>(c.B) * 4);
+
+    DeviceBuffer d_query(query_count * 2);
+    d_query.fill(0);
+    DeviceBuffer d_index_query(index_query_count * 2);
+    d_index_query.fill(0);
+    DeviceBuffer d_index(index_count * 2);
+    d_index.fill(0);
+
+    QsaProjectionView projected{
+        tensor(d_proj_query.p, c.activation, {kHeadDim, kQHeads, c.T, c.B}),
+        tensor(d_proj_key.p, c.activation, {kHeadDim, kKvHeads, c.T, c.B}),
+        tensor(d_proj_value.p, c.activation, {kHeadDim, kKvHeads, c.T, c.B}),
+        tensor(d_proj_index_query.p, c.activation, {kIndexDim, kIndexHeads, c.T, c.B}),
+        tensor(d_proj_index_key.p, c.activation, {kIndexDim, 1, c.T, c.B})};
+    QsaPrepareParameters parameters{
+        tensor(d_norm_query.p, DType::BF16, {kHeadDim}),
+        tensor(d_norm_key.p, DType::BF16, {kHeadDim}),
+        tensor(d_norm_index_query.p, DType::BF16, {kIndexDim}),
+        tensor(d_norm_index_key.p, DType::BF16, {kIndexDim}),
+        kEpsilon, kRotary, kTheta};
+    QsaBatchView batch{
+        tensor(d_positions.p, DType::I32, {c.T, c.axes, c.B}),
+        tensor(d_valid.p, DType::I32, {c.B}),
+        tensor(d_table_rows.p, DType::I32, {c.B})};
+    QsaTailStateView before{
+        tensor(d_tail_keys.p, DType::BF16, {kIndexDim, kCompress, c.B}),
+        tensor(d_tail_rope.p, DType::I32, {3, c.B})};
+    QsaCacheView cache{
+        .k_pages = tensor(d_k.p, DType::I8,
+                          {kHeadDim, kQsaTokenPageSize, kKvHeads, c.physical_pages}),
+        .v_pages = tensor(d_v.p, DType::I8,
+                          {kHeadDim, kQsaTokenPageSize, kKvHeads, c.physical_pages}),
+        .index_k_pages =
+            tensor(d_index.p, DType::BF16, {kIndexDim, kQsaIndexBlockPageSize, 1, c.index_pages}),
+        .token_page_table =
+            tensor(d_page_table.p, DType::I32,
+                   {c.logical_pages, static_cast<std::int32_t>(c.table_rows.size())}),
+        .page_table =
+            tensor(d_page_table.p, DType::I32,
+                   {c.logical_pages, static_cast<std::int32_t>(c.table_rows.size())}),
+        .k_scale_pages = tensor(d_k_scale.p, DType::FP16,
+                                {groups, kQsaTokenPageSize, kKvHeads, c.physical_pages}),
+        .v_scale_pages = tensor(d_v_scale.p, DType::FP16,
+                                {groups, kQsaTokenPageSize, kKvHeads, c.physical_pages}),
+        .storage = QsaKvStorage::Int8Group64,
+        .quant_group = 64};
+    QsaRawRecordWriteView records{
+        tensor(d_records.p, DType::BF16, {kIndexDim, c.record_width, c.B}),
+        tensor(d_rope.p, DType::I32, {3, c.record_width, c.B}),
+        tensor(d_base.p, DType::I32, {c.B})};
+    Tensor query = tensor(d_query.p, c.activation, {kHeadDim, kQHeads, c.T, c.B});
+    Tensor index_query = tensor(d_index_query.p, c.activation, {kIndexDim, kIndexHeads, c.T, c.B});
+
+    ops::qsa_prepare(projected, parameters, batch, before, cache, arena, records, query, index_query,
+                     stream);
+    cuda_synchronize(stream);
+
+    int failures = 0;
+    failures += verify_exact((c.label + " K codes").c_str(),
+                             from_device<std::int8_t>(d_k.p, kv_count), ref_k);
+    failures += verify_exact((c.label + " V codes").c_str(),
+                             from_device<std::int8_t>(d_v.p, kv_count), ref_v);
+    failures += verify_exact((c.label + " K scales").c_str(),
+                             from_device<std::uint16_t>(d_k_scale.p, kv_count), ref_k_scale);
+    failures += verify_exact((c.label + " V scales").c_str(),
+                             from_device<std::uint16_t>(d_v_scale.p, kv_count), ref_v_scale);
+    // The BF16 query/index/record/index-key outputs are independent of the main KV profile; the
+    // existing BF16/FP16 prepare cases already pin them.
+    (void)ref_query;
+    (void)ref_index_query;
+    (void)ref_index;
+    (void)ref_records;
+    (void)ref_rope;
+    (void)ref_base;
+    return failures;
+}
+
 struct IndexerCase {
     std::string label;
     DType activation = DType::BF16;
@@ -547,6 +886,11 @@ struct GqaCase {
     std::vector<std::int32_t> counts;
     std::int32_t physical_pages;
     std::int32_t index_pages;
+    bool int8 = false;
+    std::vector<std::int8_t> k_codes;
+    std::vector<std::int8_t> v_codes;
+    std::vector<std::uint16_t> k_scales;
+    std::vector<std::uint16_t> v_scales;
 };
 
 int run_sparse_gqa(const GqaCase& c, cudaStream_t stream, WorkspaceArena& arena) {
@@ -647,6 +991,149 @@ int run_sparse_gqa(const GqaCase& c, cudaStream_t stream, WorkspaceArena& arena)
         tensor(d_index.p, DType::BF16, {kIndexDim, kQsaIndexBlockPageSize, 1, c.index_pages}),
         tensor(d_page_table.p, DType::I32, {c.logical_pages, static_cast<std::int32_t>(c.table_rows.size())}),
         tensor(d_page_table.p, DType::I32, {c.logical_pages, static_cast<std::int32_t>(c.table_rows.size())})};
+    QsaBatchView batch{
+        tensor(d_positions.p, DType::I32, {c.T, c.axes, c.B}),
+        tensor(d_valid.p, DType::I32, {c.B}),
+        tensor(d_table_rows.p, DType::I32, {c.B})};
+    QsaBlockSelection selected{
+        tensor(d_selection.p, DType::I32, {kCapacity, c.T, c.B}),
+        tensor(d_counts.p, DType::I32, {c.T, c.B})};
+    Tensor out = tensor(d_out.p, c.activation, {kHeadDim, kQHeads, c.T, c.B});
+
+    ops::qsa_sparse_gqa(tensor(d_query.p, c.activation, {kHeadDim, kQHeads, c.T, c.B}),
+                        tensor(d_gate.p, c.activation, {kHeadDim, kQHeads, c.T, c.B}), cache, batch,
+                        selected, 4096, arena, out, stream);
+    cuda_synchronize(stream);
+
+    return verify_pointwise(c.label, read_activation(d_out.p, out_count, c.activation), ref,
+                            kCriterion);
+}
+
+int run_sparse_gqa_i8(const GqaCase& c, cudaStream_t stream, WorkspaceArena& arena) {
+    const std::size_t out_count = static_cast<std::size_t>(kHeadDim) * kQHeads * c.T * c.B;
+    const std::int32_t groups = kHeadDim / 64;
+    std::vector<double> ref(out_count, 0.0);
+
+    const auto decode_k = [&](std::int32_t d, std::int32_t row, std::int32_t kvh,
+                              std::int32_t physical) {
+        const std::size_t code_base =
+            static_cast<std::size_t>(d) +
+            static_cast<std::size_t>(kHeadDim) *
+                (static_cast<std::size_t>(row) +
+                 static_cast<std::size_t>(kQsaTokenPageSize) *
+                     (static_cast<std::size_t>(kvh) +
+                      static_cast<std::size_t>(kKvHeads) * static_cast<std::size_t>(physical)));
+        return double(c.k_codes[code_base]) *
+               fp16_double(c.k_scales[i8_scale_index(d, row, kvh, physical, groups, kKvHeads)]);
+    };
+    const auto decode_v = [&](std::int32_t d, std::int32_t row, std::int32_t kvh,
+                              std::int32_t physical) {
+        const std::size_t code_base =
+            static_cast<std::size_t>(d) +
+            static_cast<std::size_t>(kHeadDim) *
+                (static_cast<std::size_t>(row) +
+                 static_cast<std::size_t>(kQsaTokenPageSize) *
+                     (static_cast<std::size_t>(kvh) +
+                      static_cast<std::size_t>(kKvHeads) * static_cast<std::size_t>(physical)));
+        return double(c.v_codes[code_base]) *
+               fp16_double(c.v_scales[i8_scale_index(d, row, kvh, physical, groups, kKvHeads)]);
+    };
+
+    for (std::int32_t b = 0; b < c.B; ++b) {
+        for (std::int32_t t = 0; t < c.T; ++t) {
+            if (t >= c.valid[static_cast<std::size_t>(b)]) continue;
+            const std::int32_t position = c.positions[static_cast<std::size_t>(t * c.axes * c.B + b)];
+            const std::int32_t complete = (position + 1) / kCompress;
+            const std::int32_t count = c.counts[static_cast<std::size_t>(t + c.T * b)];
+            std::vector<std::int32_t> j;
+            for (std::int32_t i = 0; i < count; ++i) {
+                const std::int32_t g = c.selection[static_cast<std::size_t>(
+                    kCapacity * (t + c.T * b) + i)];
+                for (std::int32_t k2 = 0; k2 < kCompress; ++k2) j.push_back(4 * g + k2);
+            }
+            for (std::int32_t token = 4 * complete; token <= position; ++token) j.push_back(token);
+            if (j.empty()) continue;
+            const std::int32_t table_row = c.table_rows[static_cast<std::size_t>(b)];
+            std::vector<double> scores(j.size());
+            for (std::int32_t h = 0; h < kQHeads; ++h) {
+                const std::int32_t kv_head = h / (kQHeads / kKvHeads);
+                for (std::size_t i = 0; i < j.size(); ++i) {
+                    const std::int32_t token = j[i];
+                    const std::int32_t physical =
+                        c.page_table[static_cast<std::size_t>(
+                            token / kQsaTokenPageSize + c.logical_pages * table_row)];
+                    const std::int32_t row = token % kQsaTokenPageSize;
+                    double dot = 0.0;
+                    for (std::int32_t d = 0; d < kHeadDim; ++d) {
+                        dot += act_double(c.query[static_cast<std::size_t>(d2i(d, h, t, b, kHeadDim, kQHeads, c.T, c.B))], c.activation) *
+                               decode_k(d, row, kv_head, physical);
+                    }
+                    scores[i] = dot / 16.0;
+                }
+                double maximum = -std::numeric_limits<double>::infinity();
+                for (double s : scores) maximum = std::max(maximum, s);
+                double denominator = 0.0;
+                std::vector<double> probability(scores.size());
+                for (std::size_t i = 0; i < scores.size(); ++i) {
+                    probability[i] = std::exp(scores[i] - maximum);
+                    denominator += probability[i];
+                }
+                for (double& pr : probability) pr /= denominator;
+                for (std::int32_t d = 0; d < kHeadDim; ++d) {
+                    double attention = 0.0;
+                    for (std::size_t i = 0; i < j.size(); ++i) {
+                        const std::int32_t token = j[i];
+                        const std::int32_t physical =
+                            c.page_table[static_cast<std::size_t>(
+                                token / kQsaTokenPageSize + c.logical_pages * table_row)];
+                        const std::int32_t row = token % kQsaTokenPageSize;
+                        attention += probability[i] * decode_v(d, row, kv_head, physical);
+                    }
+                    const double gate = act_double(c.gate[static_cast<std::size_t>(d2i(d, h, t, b, kHeadDim, kQHeads, c.T, c.B))], c.activation);
+                    ref[static_cast<std::size_t>(d2i(d, h, t, b, kHeadDim, kQHeads, c.T, c.B))] =
+                        act_double(act_bits(attention * (1.0 / (1.0 + std::exp(-gate))),
+                                            c.activation),
+                                   c.activation);
+                }
+            }
+        }
+    }
+
+    DeviceBuffer d_query = to_device(c.query);
+    DeviceBuffer d_gate = to_device(c.gate);
+    DeviceBuffer d_k = to_device(c.k_codes);
+    DeviceBuffer d_v = to_device(c.v_codes);
+    DeviceBuffer d_k_scale = to_device(c.k_scales);
+    DeviceBuffer d_v_scale = to_device(c.v_scales);
+    DeviceBuffer d_positions = to_device_i32(c.positions);
+    DeviceBuffer d_valid = to_device_i32(c.valid);
+    DeviceBuffer d_table_rows = to_device_i32(c.table_rows);
+    DeviceBuffer d_page_table = to_device_i32(c.page_table);
+    DeviceBuffer d_selection = to_device_i32(c.selection);
+    DeviceBuffer d_counts = to_device_i32(c.counts);
+    DeviceBuffer d_out(out_count * 2);
+    d_out.fill(0);
+    DeviceBuffer d_index = filled_device(static_cast<std::size_t>(kIndexDim) * kQsaIndexBlockPageSize *
+                                         c.index_pages * 2, 0);
+    QsaCacheView cache{
+        .k_pages = tensor(d_k.p, DType::I8,
+                          {kHeadDim, kQsaTokenPageSize, kKvHeads, c.physical_pages}),
+        .v_pages = tensor(d_v.p, DType::I8,
+                          {kHeadDim, kQsaTokenPageSize, kKvHeads, c.physical_pages}),
+        .index_k_pages =
+            tensor(d_index.p, DType::BF16, {kIndexDim, kQsaIndexBlockPageSize, 1, c.index_pages}),
+        .token_page_table =
+            tensor(d_page_table.p, DType::I32,
+                   {c.logical_pages, static_cast<std::int32_t>(c.table_rows.size())}),
+        .page_table =
+            tensor(d_page_table.p, DType::I32,
+                   {c.logical_pages, static_cast<std::int32_t>(c.table_rows.size())}),
+        .k_scale_pages = tensor(d_k_scale.p, DType::FP16,
+                                {groups, kQsaTokenPageSize, kKvHeads, c.physical_pages}),
+        .v_scale_pages = tensor(d_v_scale.p, DType::FP16,
+                                {groups, kQsaTokenPageSize, kKvHeads, c.physical_pages}),
+        .storage = QsaKvStorage::Int8Group64,
+        .quant_group = 64};
     QsaBatchView batch{
         tensor(d_positions.p, DType::I32, {c.T, c.axes, c.B}),
         tensor(d_valid.p, DType::I32, {c.B}),
@@ -821,6 +1308,101 @@ int run_prepare_cases(cudaStream_t stream, WorkspaceArena& arena) {
     p2.tail_rope = {1, 2, 3};
     failures += run_prepare(p2, stream, arena);
     failures += run_prepare(fp16_prepare(p2), stream, arena);
+
+    // INT8-G64 append. The K projections are exact integers, the key norm gain is zero and every
+    // rotary coordinate is zero, so norm+RoPE is the exact per-head scale x/sqrt(mean(x^2)+eps):
+    // every group's code is the integer itself and the test pins codes/scales exactly, including a
+    // zero-scale group and every 64-feature group boundary.
+    {
+        PrepareCase p3;
+        p3.label = "qsa_prepare int8-g64";
+        p3.T = 1;
+        p3.B = 2;
+        p3.axes = 1;
+        p3.logical_pages = 1;
+        p3.record_width = 1;
+        p3.physical_pages = 2;
+        p3.index_pages = 4;
+        p3.valid = {1, 1};
+        p3.table_rows = {0, 1};
+        p3.positions = {0, 0};
+        p3.page_table = {0, 1};
+        const std::int32_t group_max[4] = {127, 5, 1, 0};
+        p3.proj_key.assign(static_cast<std::size_t>(kHeadDim) * kKvHeads * 2, 0);
+        for (std::int32_t b = 0; b < 2; ++b) {
+            for (std::int32_t h = 0; h < kKvHeads; ++h) {
+                for (std::int32_t d = 0; d < kHeadDim; ++d) {
+                    const std::int32_t g = d / 64;
+                    const std::int32_t m_max = group_max[(g + b + h) % 4];
+                    const std::int32_t local = d % 64;
+                    int m = 0;
+                    if (m_max != 0) {
+                        m = ((local * 13 + 7 * g + 3 * b) % (2 * m_max + 1)) - m_max;
+                        if (local == 0) m = m_max;
+                        if (local == 1) m = -m_max;
+                    }
+                    p3.proj_key[static_cast<std::size_t>(
+                        d + kHeadDim * (h + kKvHeads * b))] = double_bf16(static_cast<double>(m));
+                }
+            }
+        }
+        p3.proj_value =
+            bf16_inputs(static_cast<std::size_t>(kHeadDim) * kKvHeads * 2, 33U, -3.0F, 3.0F);
+        for (std::int32_t b = 0; b < 2; ++b) {
+            for (std::int32_t h = 0; h < kKvHeads; ++h) {
+                const std::int32_t zero_group = (b + h) % 4;
+                for (std::int32_t d = zero_group * 64; d < (zero_group + 1) * 64; ++d) {
+                    p3.proj_value[static_cast<std::size_t>(d + kHeadDim * (h + kKvHeads * b))] =
+                        double_bf16(0.0);
+                }
+            }
+        }
+        p3.proj_query = bf16_inputs(static_cast<std::size_t>(kHeadDim) * kQHeads, 34U, -2.0F, 2.0F);
+        p3.proj_index_query =
+            bf16_inputs(static_cast<std::size_t>(kIndexDim) * kIndexHeads, 35U, -2.0F, 2.0F);
+        p3.proj_index_key = bf16_inputs(static_cast<std::size_t>(kIndexDim), 36U, -2.0F, 2.0F);
+        p3.norm_query = bf16_inputs(kHeadDim, 37U, 0.5F, 2.0F);
+        p3.norm_key.assign(kHeadDim, double_bf16(0.0));
+        p3.norm_index_query = bf16_inputs(kIndexDim, 38U, 0.5F, 2.0F);
+        p3.norm_index_key = bf16_inputs(kIndexDim, 39U, 0.5F, 2.0F);
+        p3.tail_keys.assign(static_cast<std::size_t>(kIndexDim) * kCompress * 2, 0);
+        p3.tail_rope = {0, 0, 0, 0, 0, 0};
+        failures += run_prepare_i8(p3, stream, arena);
+        failures += run_prepare_i8(fp16_prepare(p3), stream, arena);
+    }
+
+    // INT8-G64 with a real norm gain and nonzero rotary coordinates. The oracle evaluates the
+    // full norm+RoPE formula in FP64 and quantizes that, so codes derived from a BF16-rounded K
+    // intermediate would not match. This also exercises multiple pages/rows.
+    {
+        PrepareCase p4;
+        p4.label = "qsa_prepare int8-g64 rope";
+        p4.T = 2;
+        p4.B = 1;
+        p4.axes = 1;
+        p4.logical_pages = 1;
+        p4.record_width = 2;
+        p4.physical_pages = 1;
+        p4.index_pages = 4;
+        p4.valid = {2};
+        p4.table_rows = {0};
+        p4.positions = {5, 6};
+        p4.page_table = {0};
+        p4.proj_key = bf16_inputs(static_cast<std::size_t>(kHeadDim) * kKvHeads * 2, 43U, -2.0F, 2.0F);
+        p4.proj_value = bf16_inputs(static_cast<std::size_t>(kHeadDim) * kKvHeads * 2, 44U, -2.0F, 2.0F);
+        p4.proj_query = bf16_inputs(static_cast<std::size_t>(kHeadDim) * kQHeads * 2, 45U, -2.0F, 2.0F);
+        p4.proj_index_query =
+            bf16_inputs(static_cast<std::size_t>(kIndexDim) * kIndexHeads * 2, 46U, -2.0F, 2.0F);
+        p4.proj_index_key = bf16_inputs(static_cast<std::size_t>(kIndexDim) * 2, 47U, -2.0F, 2.0F);
+        p4.norm_query = bf16_inputs(kHeadDim, 48U, 0.5F, 2.0F);
+        p4.norm_key = bf16_inputs(kHeadDim, 49U, 0.5F, 2.0F);
+        p4.norm_index_query = bf16_inputs(kIndexDim, 50U, 0.5F, 2.0F);
+        p4.norm_index_key = bf16_inputs(kIndexDim, 51U, 0.5F, 2.0F);
+        p4.tail_keys.assign(static_cast<std::size_t>(kIndexDim) * kCompress, 0);
+        p4.tail_rope = {0, 0, 0};
+        failures += run_prepare_i8(p4, stream, arena);
+        failures += run_prepare_i8(fp16_prepare(p4), stream, arena);
+    }
 
     return failures;
 }
@@ -1096,6 +1678,84 @@ int run_gqa_cases(cudaStream_t stream, WorkspaceArena& arena) {
     g3.counts = {0, 0};
     failures += run_sparse_gqa(g3, stream, arena);
     failures += run_sparse_gqa(fp16_gqa(g3), stream, arena);
+
+    // INT8-G64 decode + attention. Codes span the full [-127, 127] range and one scale per cache
+    // page is forced to zero so a whole 64-feature group decodes to zero.
+    const auto make_int8_case = [](GqaCase& target, std::uint32_t seed, std::int32_t zero_index) {
+        const std::size_t kv_count =
+            static_cast<std::size_t>(kHeadDim) * kQsaTokenPageSize * kKvHeads * target.physical_pages;
+        target.int8 = true;
+        target.k_codes.resize(kv_count);
+        target.v_codes.resize(kv_count);
+        for (std::size_t i = 0; i < kv_count; ++i) {
+            target.k_codes[i] = int8_code_input(i, seed);
+            target.v_codes[i] = int8_code_input(i, seed + 1);
+        }
+        std::vector<float> scales(kv_count);
+        fill_uniform(scales, seed + 2, 1.0e-3F, 2.0F);
+        target.k_scales.resize(kv_count);
+        target.v_scales.resize(kv_count);
+        for (std::size_t i = 0; i < kv_count; ++i) {
+            target.k_scales[i] = f32_to_f16(scales[i]);
+            target.v_scales[i] = f32_to_f16(scales[(i + 7) % kv_count]);
+        }
+        target.k_scales[static_cast<std::size_t>(zero_index)] = 0;
+        target.v_scales[static_cast<std::size_t>(zero_index)] = 0;
+    };
+    const auto prepare_int8_coords = [](GqaCase& target, std::uint32_t seed) {
+        target.query = bf16_inputs(static_cast<std::size_t>(kHeadDim) * kQHeads * target.T, seed, -2.0F,
+                                   2.0F);
+        target.gate = bf16_inputs(static_cast<std::size_t>(kHeadDim) * kQHeads * target.T, seed + 1,
+                                  -2.0F, 2.0F);
+    };
+
+    GqaCase i8a;
+    i8a.label = "qsa_sparse_gqa int8 tails";
+    i8a.T = 3;
+    i8a.B = 1;
+    i8a.axes = 1;
+    i8a.logical_pages = 2;
+    i8a.physical_pages = 2;
+    i8a.index_pages = 2;
+    i8a.valid = {3};
+    i8a.table_rows = {0};
+    i8a.positions = {7, 8, 10};
+    i8a.page_table = {0, 1};
+    prepare_int8_coords(i8a, 91U);
+    i8a.selection.assign(static_cast<std::size_t>(kCapacity) * 3, kSentinelI32);
+    i8a.counts.assign(3, 0);
+    for (std::int32_t t = 0; t < 3; ++t) {
+        const std::int32_t complete = (i8a.positions[static_cast<std::size_t>(t)] + 1) / kCompress;
+        i8a.counts[static_cast<std::size_t>(t)] = complete;
+        for (std::int32_t g = 0; g < complete; ++g) {
+            i8a.selection[static_cast<std::size_t>(kCapacity * t + g)] = g;
+        }
+    }
+    make_int8_case(i8a, 93U, 0);
+    failures += run_sparse_gqa_i8(i8a, stream, arena);
+    failures += run_sparse_gqa_i8(fp16_gqa(i8a), stream, arena);
+
+    GqaCase i8b;
+    i8b.label = "qsa_sparse_gqa int8 partial selection";
+    i8b.T = 1;
+    i8b.B = 1;
+    i8b.axes = 1;
+    i8b.logical_pages = 2;
+    i8b.physical_pages = 2;
+    i8b.index_pages = 2;
+    i8b.valid = {1};
+    i8b.table_rows = {0};
+    i8b.positions = {41};
+    i8b.page_table = {0, 1};
+    prepare_int8_coords(i8b, 95U);
+    i8b.selection.assign(kCapacity, kSentinelI32);
+    i8b.selection[0] = 1;
+    i8b.selection[1] = 4;
+    i8b.selection[2] = 7;
+    i8b.counts = {3};
+    make_int8_case(i8b, 97U, kHeadDim * kKvHeads);
+    failures += run_sparse_gqa_i8(i8b, stream, arena);
+    failures += run_sparse_gqa_i8(fp16_gqa(i8b), stream, arena);
 
     return failures;
 }

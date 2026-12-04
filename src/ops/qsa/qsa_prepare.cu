@@ -15,6 +15,10 @@ namespace ninfer::ops {
 namespace {
 
 using detail::QsaAct;
+using detail::kQsaKvQuantGroup;
+using detail::qsa_int8_code;
+using detail::qsa_int8_inverse_scale;
+using detail::qsa_int8_scale;
 using detail::qsa_position_axis;
 using detail::qsa_rope_dim;
 using detail::qsa_row_position;
@@ -125,6 +129,109 @@ __global__ void prepare_key_value_kernel(
     for (int d = threadIdx.x; d < head_dim; d += blockDim.x) {
         k_pages[cache_base + d] =
             __float2bfloat16_rn(qsa_rope_dim(values, d, rotary_dim, theta, rho0, rho1, rho2));
+    }
+}
+
+// INT8-G64 main K/V append. The K path normalizes and rotates in FP32 and quantizes that FP32
+// result directly (no BF16 intermediate); the V path quantizes the FP32 projection value. Every
+// 64-feature group computes its own absmax, stores FP16_RNE(absmax/127) and RNE/clamps the codes.
+template <class A>
+__global__ void prepare_key_value_i8_kernel(
+    const A* projected_key, const A* projected_value, const __nv_bfloat16* weight,
+    const int* positions, const int* valid_columns, const int* table_rows, int tokens, int batch,
+    int axes, int head_dim, int kv_heads, int groups, float epsilon, int rotary_dim, float theta,
+    const int* page_table, int logical_pages, std::int8_t* k_pages, __half* k_scales,
+    std::int8_t* v_pages, __half* v_scales) {
+    extern __shared__ float shared[];
+    float* values      = shared;
+    float* rotated     = shared + head_dim;
+    float* group_abs   = rotated + head_dim;
+    float* group_scale = group_abs + groups;
+
+    const int index   = blockIdx.x;
+    const int kv_head = index % kv_heads;
+    const int t       = (index / kv_heads) % tokens;
+    const int b       = index / (kv_heads * tokens);
+    const int columns = valid_columns == nullptr ? tokens : valid_columns[b];
+    if (t >= columns) { return; }
+
+    const std::int64_t input_base =
+        static_cast<std::int64_t>(head_dim) *
+        (kv_head + static_cast<std::int64_t>(kv_heads) *
+                       (t + static_cast<std::int64_t>(tokens) * b));
+    const int position  = qsa_row_position(positions, t, b, batch, axes);
+    const int table_row = table_rows[b];
+    const int page      = position / kQsaTokenPageSize;
+    const int row       = position % kQsaTokenPageSize;
+    const int physical  = page_table[static_cast<std::int64_t>(page) +
+                                     static_cast<std::int64_t>(logical_pages) * table_row];
+    const std::int64_t cache_base =
+        head_dim * (static_cast<std::int64_t>(row) +
+                    kQsaTokenPageSize * (static_cast<std::int64_t>(kv_head) +
+                                         static_cast<std::int64_t>(kv_heads) * physical));
+    const std::int64_t scale_base = cache_base / kQsaKvQuantGroup;
+
+    for (int g = threadIdx.x; g < groups; g += blockDim.x) { group_abs[g] = 0.0F; }
+
+    // K: normalize, rotate, then quantize the FP32 result.
+    for (int d = threadIdx.x; d < head_dim; d += blockDim.x) {
+        values[d] = QsaAct<A>::to_float(projected_key[input_base + d]);
+    }
+    __syncthreads();
+
+    float square = 0.0F;
+    for (int d = threadIdx.x; d < head_dim; d += blockDim.x) { square += values[d] * values[d]; }
+    const float total = block_sum(rotated, square, blockDim.x);
+    const float inverse = rsqrtf(total / static_cast<float>(head_dim) + epsilon);
+    for (int d = threadIdx.x; d < head_dim; d += blockDim.x) {
+        values[d] = values[d] * (1.0F + __bfloat162float(weight[d])) * inverse;
+    }
+    __syncthreads();
+
+    const int rho0 = qsa_position_axis(positions, t, b, batch, axes, 0);
+    const int rho1 = qsa_position_axis(positions, t, b, batch, axes, 1);
+    const int rho2 = qsa_position_axis(positions, t, b, batch, axes, 2);
+    for (int d = threadIdx.x; d < head_dim; d += blockDim.x) {
+        rotated[d] = qsa_rope_dim(values, d, rotary_dim, theta, rho0, rho1, rho2);
+    }
+    __syncthreads();
+
+    for (int d = threadIdx.x; d < head_dim; d += blockDim.x) {
+        atomicMax(reinterpret_cast<int*>(&group_abs[d / kQsaKvQuantGroup]),
+                  __float_as_int(fabsf(rotated[d])));
+    }
+    __syncthreads();
+    if (threadIdx.x < groups) {
+        const __half scale = qsa_int8_scale(group_abs[threadIdx.x]);
+        k_scales[scale_base + threadIdx.x] = scale;
+        group_scale[threadIdx.x]           = qsa_int8_inverse_scale(scale);
+    }
+    __syncthreads();
+    for (int d = threadIdx.x; d < head_dim; d += blockDim.x) {
+        k_pages[cache_base + d] =
+            qsa_int8_code(rotated[d], group_scale[d / kQsaKvQuantGroup]);
+    }
+    __syncthreads();
+
+    // V: quantize the FP32 projection value with the same codec and group.
+    for (int g = threadIdx.x; g < groups; g += blockDim.x) { group_abs[g] = 0.0F; }
+    for (int d = threadIdx.x; d < head_dim; d += blockDim.x) {
+        values[d] = QsaAct<A>::to_float(projected_value[input_base + d]);
+    }
+    __syncthreads();
+    for (int d = threadIdx.x; d < head_dim; d += blockDim.x) {
+        atomicMax(reinterpret_cast<int*>(&group_abs[d / kQsaKvQuantGroup]),
+                  __float_as_int(fabsf(values[d])));
+    }
+    __syncthreads();
+    if (threadIdx.x < groups) {
+        const __half scale = qsa_int8_scale(group_abs[threadIdx.x]);
+        v_scales[scale_base + threadIdx.x] = scale;
+        group_scale[threadIdx.x]           = qsa_int8_inverse_scale(scale);
+    }
+    __syncthreads();
+    for (int d = threadIdx.x; d < head_dim; d += blockDim.x) {
+        v_pages[cache_base + d] = qsa_int8_code(values[d], group_scale[d / kQsaKvQuantGroup]);
     }
 }
 
@@ -257,8 +364,21 @@ void qsa_prepare(const QsaProjectionView& projected, const QsaPrepareParameters&
     qsa_require(query.dtype == activation, "query output dtype must match the activation");
     qsa_require(index_query.dtype == activation,
                 "index query output dtype must match the activation");
-    qsa_require_dtype(cache.k_pages, DType::BF16, "key cache must be BF16");
-    qsa_require_dtype(cache.v_pages, DType::FP16, "value cache must be FP16");
+    qsa_require(cache.storage == QsaKvStorage::Bf16Fp16 ||
+                    cache.storage == QsaKvStorage::Int8Group64,
+                "invalid main K/V storage selector");
+    if (cache.storage == QsaKvStorage::Int8Group64) {
+        qsa_require(cache.quant_group == detail::kQsaKvQuantGroup,
+                    "INT8 K/V storage requires quant_group 64");
+        qsa_require_dtype(cache.k_pages, DType::I8, "INT8 key cache must be I8");
+        qsa_require_dtype(cache.v_pages, DType::I8, "INT8 value cache must be I8");
+        qsa_require_dtype(cache.k_scale_pages, DType::FP16, "INT8 key scales must be FP16");
+        qsa_require_dtype(cache.v_scale_pages, DType::FP16, "INT8 value scales must be FP16");
+    } else {
+        qsa_require(cache.quant_group == 0, "BF16/FP16 K/V storage requires quant_group 0");
+        qsa_require_dtype(cache.k_pages, DType::BF16, "key cache must be BF16");
+        qsa_require_dtype(cache.v_pages, DType::FP16, "value cache must be FP16");
+    }
     qsa_require_dtype(cache.index_k_pages, DType::BF16, "index key cache must be BF16");
     qsa_require_dtype(cache.token_page_table, DType::I32, "token page table must be I32");
     qsa_require_dtype(cache.page_table, DType::I32, "index page table must be I32");
@@ -335,6 +455,24 @@ void qsa_prepare(const QsaProjectionView& projected, const QsaPrepareParameters&
                     cache.v_pages.ne[1] == kQsaTokenPageSize &&
                     cache.v_pages.ne[2] == kv_heads,
                 "value cache plane shape mismatch");
+    const std::int32_t quant_groups =
+        cache.storage == QsaKvStorage::Int8Group64 ? head_dim / detail::kQsaKvQuantGroup : 0;
+    if (cache.storage == QsaKvStorage::Int8Group64) {
+        qsa_require(head_dim % detail::kQsaKvQuantGroup == 0,
+                    "INT8 K/V storage requires head_dim divisible by 64");
+        qsa_require(cache.k_pages.ne[3] == cache.v_pages.ne[3],
+                    "INT8 K/V planes must share a physical page extent");
+        qsa_require(cache.k_scale_pages.ne[0] == quant_groups &&
+                        cache.k_scale_pages.ne[1] == kQsaTokenPageSize &&
+                        cache.k_scale_pages.ne[2] == kv_heads &&
+                        cache.k_scale_pages.ne[3] == cache.k_pages.ne[3],
+                    "key scale plane shape mismatch");
+        qsa_require(cache.v_scale_pages.ne[0] == quant_groups &&
+                        cache.v_scale_pages.ne[1] == kQsaTokenPageSize &&
+                        cache.v_scale_pages.ne[2] == kv_heads &&
+                        cache.v_scale_pages.ne[3] == cache.v_pages.ne[3],
+                    "value scale plane shape mismatch");
+    }
     qsa_require(cache.index_k_pages.ne[0] == index_dim &&
                     cache.index_k_pages.ne[1] == kQsaIndexBlockPageSize &&
                     cache.index_k_pages.ne[2] == 1,
@@ -374,6 +512,10 @@ void qsa_prepare(const QsaProjectionView& projected, const QsaPrepareParameters&
     qsa_require_contiguous(index_query, "index query output must be contiguous");
     qsa_require_contiguous(cache.k_pages, "key cache must be contiguous");
     qsa_require_contiguous(cache.v_pages, "value cache must be contiguous");
+    if (cache.storage == QsaKvStorage::Int8Group64) {
+        qsa_require_contiguous(cache.k_scale_pages, "key scale cache must be contiguous");
+        qsa_require_contiguous(cache.v_scale_pages, "value scale cache must be contiguous");
+    }
     qsa_require_contiguous(cache.index_k_pages, "index key cache must be contiguous");
     qsa_require_contiguous(cache.token_page_table, "token page table must be contiguous");
     qsa_require_contiguous(cache.page_table, "index page table must be contiguous");
@@ -408,8 +550,14 @@ void qsa_prepare(const QsaProjectionView& projected, const QsaPrepareParameters&
         positive_grid(static_cast<std::int64_t>(tokens) * batch_sz * kv_heads, "key/value grid");
     const std::int64_t block_columns = positive_grid((tokens + 3) / 4 + 1, "index block grid");
 
-    auto* k_pages = static_cast<__nv_bfloat16*>(cache.k_pages.data);
-    auto* v_pages = static_cast<__half*>(cache.v_pages.data);
+    const bool int8_kv = cache.storage == QsaKvStorage::Int8Group64;
+    auto* k_pages = static_cast<__nv_bfloat16*>(int8_kv ? nullptr : cache.k_pages.data);
+    auto* v_pages = static_cast<__half*>(int8_kv ? nullptr : cache.v_pages.data);
+    auto* k_codes = static_cast<std::int8_t*>(int8_kv ? cache.k_pages.data : nullptr);
+    auto* v_codes = static_cast<std::int8_t*>(int8_kv ? cache.v_pages.data : nullptr);
+    auto* k_scales = static_cast<__half*>(int8_kv ? cache.k_scale_pages.data : nullptr);
+    auto* v_scales = static_cast<__half*>(int8_kv ? cache.v_scale_pages.data : nullptr);
+    const int i8_shared_bytes = (2 * head_dim + 2 * quant_groups) * static_cast<int>(sizeof(float));
     auto* record_keys = static_cast<__nv_bfloat16*>(records.raw_keys.data);
     auto* record_rope = static_cast<int*>(records.rope_positions.data);
     auto* base_positions = static_cast<int*>(records.base_positions.data);
@@ -432,12 +580,21 @@ void qsa_prepare(const QsaProjectionView& projected, const QsaPrepareParameters&
             projected_index_query, index_query_norm, positions, valid_columns, tokens, batch_sz,
             axes, index_dim, index_heads, parameters.rms_epsilon, parameters.rotary_dim,
             parameters.theta, static_cast<__half*>(index_query.data));
-        prepare_key_value_kernel<__half><<<static_cast<unsigned>(kv_blocks), 256,
-                                           2 * head_dim * sizeof(float), stream>>>(
-            projected_key, projected_value, key_norm, positions, valid_columns, table_rows,
-            tokens, batch_sz, axes, head_dim, kv_heads, parameters.rms_epsilon,
-            parameters.rotary_dim, parameters.theta, token_page_table, token_logical_pages,
-            k_pages, v_pages);
+        if (int8_kv) {
+            prepare_key_value_i8_kernel<__half><<<static_cast<unsigned>(kv_blocks), 256,
+                                                  i8_shared_bytes, stream>>>(
+                projected_key, projected_value, key_norm, positions, valid_columns, table_rows,
+                tokens, batch_sz, axes, head_dim, kv_heads, quant_groups, parameters.rms_epsilon,
+                parameters.rotary_dim, parameters.theta, token_page_table, token_logical_pages,
+                k_codes, k_scales, v_codes, v_scales);
+        } else {
+            prepare_key_value_kernel<__half><<<static_cast<unsigned>(kv_blocks), 256,
+                                               2 * head_dim * sizeof(float), stream>>>(
+                projected_key, projected_value, key_norm, positions, valid_columns, table_rows,
+                tokens, batch_sz, axes, head_dim, kv_heads, parameters.rms_epsilon,
+                parameters.rotary_dim, parameters.theta, token_page_table, token_logical_pages,
+                k_pages, v_pages);
+        }
         prepare_records_kernel<__half><<<dim3(static_cast<unsigned>(tokens),
                                               static_cast<unsigned>(batch_sz)),
                                          128, 0, stream>>>(
@@ -469,12 +626,21 @@ void qsa_prepare(const QsaProjectionView& projected, const QsaPrepareParameters&
             projected_index_query, index_query_norm, positions, valid_columns, tokens, batch_sz,
             axes, index_dim, index_heads, parameters.rms_epsilon, parameters.rotary_dim,
             parameters.theta, static_cast<__nv_bfloat16*>(index_query.data));
-        prepare_key_value_kernel<__nv_bfloat16><<<static_cast<unsigned>(kv_blocks), 256,
-                                                  2 * head_dim * sizeof(float), stream>>>(
-            projected_key, projected_value, key_norm, positions, valid_columns, table_rows,
-            tokens, batch_sz, axes, head_dim, kv_heads, parameters.rms_epsilon,
-            parameters.rotary_dim, parameters.theta, token_page_table, token_logical_pages,
-            k_pages, v_pages);
+        if (int8_kv) {
+            prepare_key_value_i8_kernel<__nv_bfloat16><<<static_cast<unsigned>(kv_blocks), 256,
+                                                         i8_shared_bytes, stream>>>(
+                projected_key, projected_value, key_norm, positions, valid_columns, table_rows,
+                tokens, batch_sz, axes, head_dim, kv_heads, quant_groups, parameters.rms_epsilon,
+                parameters.rotary_dim, parameters.theta, token_page_table, token_logical_pages,
+                k_codes, k_scales, v_codes, v_scales);
+        } else {
+            prepare_key_value_kernel<__nv_bfloat16><<<static_cast<unsigned>(kv_blocks), 256,
+                                                      2 * head_dim * sizeof(float), stream>>>(
+                projected_key, projected_value, key_norm, positions, valid_columns, table_rows,
+                tokens, batch_sz, axes, head_dim, kv_heads, parameters.rms_epsilon,
+                parameters.rotary_dim, parameters.theta, token_page_table, token_logical_pages,
+                k_pages, v_pages);
+        }
         prepare_records_kernel<__nv_bfloat16><<<dim3(static_cast<unsigned>(tokens),
                                                      static_cast<unsigned>(batch_sz)),
                                                 128, 0, stream>>>(

@@ -50,13 +50,15 @@ __device__ float reference_block_reduce_max(float* scratch, float value) {
     return scratch[0];
 }
 
-template <class A>
+template <class A, bool Int8>
 __global__ void reference_sparse_gqa_kernel(const A* query, const A* output_gate,
                                             const int* positions, const int* valid_columns,
                                             const int* table_rows, int tokens, int batch, int axes,
                                             int head_dim, int q_heads, int kv_heads,
                                             const int* page_table, int logical_pages,
                                             const __nv_bfloat16* k_pages, const __half* v_pages,
+                                            const std::int8_t* k_codes, const __half* k_scales,
+                                            const std::int8_t* v_codes, const __half* v_scales,
                                             const int* selection, const int* counts, A* out) {
     __shared__ float reduce[256];
     __shared__ float probabilities[4 * kCapacity + 3];
@@ -109,16 +111,51 @@ __global__ void reference_sparse_gqa_kernel(const A* query, const A* output_gate
                                         static_cast<std::int64_t>(kv_heads) * physical));
     };
 
-    for (int j = 0; j < count_j; ++j) {
+    const auto decode_k = [&](std::int64_t offset, int d) {
+        if constexpr (Int8) {
+            return detail::qsa_int8_decode(k_codes[offset + d],
+                                           k_scales[offset / 64 + d / 64]);
+        } else {
+            return __bfloat162float(k_pages[offset + d]);
+        }
+    };
+    const auto decode_v = [&](std::int64_t offset, int d) {
+        if constexpr (Int8) {
+            return detail::qsa_int8_decode(v_codes[offset + d],
+                                           v_scales[offset / 64 + d / 64]);
+        } else {
+            return __half2float(v_pages[offset + d]);
+        }
+    };
+
+    // Mirror the production warp reduction order exactly: each warp scores one j over eight
+    // 32-lane slices, combines the eight partial products pairwise, then reduces the 32 lane sums
+    // with the offset-16/8/4/2/1 shuffle tree. The exact result is the reduction-order contract.
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int warps = blockDim.x >> 5;
+    for (int j = warp; j < count_j; j += warps) {
         const int token = token_of(j);
         const std::int64_t cache_base = key_offset(token);
-        float dot = 0.0F;
-        for (int d = threadIdx.x; d < head_dim; d += blockDim.x) {
-            dot += QsaAct<A>::to_float(query[output_base + d]) *
-                   __bfloat162float(k_pages[cache_base + d]);
+        float partial[8];
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const int d = lane + 32 * k;
+            partial[k] = QsaAct<A>::to_float(query[output_base + d]) * decode_k(cache_base, d);
         }
-        const float total = reference_block_reduce_sum(reduce, dot);
-        if (threadIdx.x == 0) { probabilities[j] = total * scale; }
+        partial[0] += partial[4];
+        partial[1] += partial[5];
+        partial[2] += partial[6];
+        partial[3] += partial[7];
+        partial[0] += partial[2];
+        partial[1] += partial[3];
+        float total = partial[0] + partial[1];
+        total += __shfl_down_sync(0xffffffffU, total, 16);
+        total += __shfl_down_sync(0xffffffffU, total, 8);
+        total += __shfl_down_sync(0xffffffffU, total, 4);
+        total += __shfl_down_sync(0xffffffffU, total, 2);
+        total += __shfl_down_sync(0xffffffffU, total, 1);
+        if (lane == 0) { probabilities[j] = total * scale; }
     }
     __syncthreads();
 
@@ -143,7 +180,7 @@ __global__ void reference_sparse_gqa_kernel(const A* query, const A* output_gate
         for (int j = 0; j < count_j; ++j) {
             const int token = token_of(j);
             const std::int64_t cache_base = key_offset(token);
-            attention += probabilities[j] * __half2float(v_pages[cache_base + d]);
+            attention += probabilities[j] * decode_v(cache_base, d);
         }
         const float gate = QsaAct<A>::to_float(output_gate[output_base + d]);
         const float sigmoid = 1.0F / (1.0F + expf(-gate));
@@ -178,6 +215,7 @@ struct Case {
     std::int32_t physical_pages = 1;
     std::int32_t q_heads        = 24;
     std::int32_t kv_heads       = 2;
+    bool int8                   = false;
 };
 
 int run_case(const Case& c, cudaStream_t stream, WorkspaceArena& arena) {
@@ -194,8 +232,36 @@ int run_case(const Case& c, cudaStream_t stream, WorkspaceArena& arena) {
         c.activation == DType::FP16
             ? to_device_f16(random_values(act_count, c.seed + 1, -2.0F, 2.0F))
             : to_device_bf16(random_values(act_count, c.seed + 1, -2.0F, 2.0F));
-    DeviceBuffer d_k = to_device_bf16(random_values(page_count, c.seed + 2, -2.0F, 2.0F));
-    DeviceBuffer d_v = to_device_f16(random_values(page_count, c.seed + 3, -2.0F, 2.0F));
+    std::vector<std::int8_t> hk_codes;
+    std::vector<std::int8_t> hv_codes;
+    std::vector<std::uint16_t> hk_scales;
+    std::vector<std::uint16_t> hv_scales;
+    if (c.int8) {
+        hk_codes.resize(page_count);
+        hv_codes.resize(page_count);
+        for (std::size_t i = 0; i < page_count; ++i) {
+            hk_codes[i] = static_cast<std::int8_t>(
+                static_cast<int>((i * 2654435761U + c.seed) % 255U) - 127);
+            hv_codes[i] = static_cast<std::int8_t>(
+                static_cast<int>((i * 40503U + c.seed + 5U) % 255U) - 127);
+        }
+        const std::size_t scale_count = page_count / 64;
+        const std::vector<float> sf = random_values(scale_count, c.seed + 4, 1.0e-3F, 2.0F);
+        hk_scales.resize(scale_count);
+        hv_scales.resize(scale_count);
+        for (std::size_t i = 0; i < scale_count; ++i) {
+            hk_scales[i] = f32_to_f16(sf[i]);
+            hv_scales[i] = f32_to_f16(sf[(i + 3) % scale_count]);
+        }
+        hk_scales[0] = 0;
+        hv_scales[0] = 0;
+    }
+    DeviceBuffer d_k = c.int8 ? to_device(hk_codes)
+                              : to_device_bf16(random_values(page_count, c.seed + 2, -2.0F, 2.0F));
+    DeviceBuffer d_v = c.int8 ? to_device(hv_codes)
+                              : to_device_f16(random_values(page_count, c.seed + 3, -2.0F, 2.0F));
+    DeviceBuffer d_k_scale = c.int8 ? to_device(hk_scales) : DeviceBuffer(0);
+    DeviceBuffer d_v_scale = c.int8 ? to_device(hv_scales) : DeviceBuffer(0);
     DeviceBuffer d_positions = to_device_i32(c.positions);
     DeviceBuffer d_valid     = to_device_i32(c.valid);
     DeviceBuffer d_rows      = to_device_i32(c.table_rows);
@@ -209,11 +275,19 @@ int run_case(const Case& c, cudaStream_t stream, WorkspaceArena& arena) {
 
     const std::int32_t table_rows = static_cast<std::int32_t>(c.table_rows.size());
     QsaCacheView cache{
-        tensor(d_k.p, DType::BF16, {kHeadDim, kPageSize, c.kv_heads, c.physical_pages}),
-        tensor(d_v.p, DType::FP16, {kHeadDim, kPageSize, c.kv_heads, c.physical_pages}),
-        Tensor{},
-        tensor(d_page.p, DType::I32, {c.logical_pages, table_rows}),
-        Tensor{}};
+        .k_pages = tensor(d_k.p, c.int8 ? DType::I8 : DType::BF16,
+                          {kHeadDim, kPageSize, c.kv_heads, c.physical_pages}),
+        .v_pages = tensor(d_v.p, c.int8 ? DType::I8 : DType::FP16,
+                          {kHeadDim, kPageSize, c.kv_heads, c.physical_pages}),
+        .index_k_pages = Tensor{},
+        .token_page_table = tensor(d_page.p, DType::I32, {c.logical_pages, table_rows}),
+        .page_table = Tensor{},
+        .k_scale_pages = tensor(d_k_scale.p, DType::FP16,
+                                {kHeadDim / 64, kPageSize, c.kv_heads, c.physical_pages}),
+        .v_scale_pages = tensor(d_v_scale.p, DType::FP16,
+                                {kHeadDim / 64, kPageSize, c.kv_heads, c.physical_pages}),
+        .storage = c.int8 ? QsaKvStorage::Int8Group64 : QsaKvStorage::Bf16Fp16,
+        .quant_group = c.int8 ? 64 : 0};
     QsaBatchView batch{tensor(d_positions.p, DType::I32, {c.T, c.axes, c.B}),
                        tensor(d_valid.p, DType::I32, {c.B}),
                        tensor(d_rows.p, DType::I32, {c.B})};
@@ -227,19 +301,42 @@ int run_case(const Case& c, cudaStream_t stream, WorkspaceArena& arena) {
     const auto* page      = static_cast<const int*>(d_page.p);
     const auto* selection = static_cast<const int*>(d_selection.p);
     const auto* counts    = static_cast<const int*>(d_counts.p);
+    const auto* k_codes = static_cast<const std::int8_t*>(d_k.p);
+    const auto* v_codes = static_cast<const std::int8_t*>(d_v.p);
+    const auto* k_scales = static_cast<const __half*>(d_k_scale.p);
+    const auto* v_scales = static_cast<const __half*>(d_v_scale.p);
     if (c.activation == DType::FP16) {
-        reference_sparse_gqa_kernel<__half><<<grid, 256, 0, stream>>>(
-            static_cast<const __half*>(d_query.p), static_cast<const __half*>(d_gate.p),
-            positions, valid, rows, c.T, c.B, c.axes, kHeadDim, c.q_heads, c.kv_heads, page,
-            c.logical_pages, static_cast<const __nv_bfloat16*>(d_k.p),
-            static_cast<const __half*>(d_v.p), selection, counts, static_cast<__half*>(d_ref.p));
+        if (c.int8) {
+            reference_sparse_gqa_kernel<__half, true><<<grid, 256, 0, stream>>>(
+                static_cast<const __half*>(d_query.p), static_cast<const __half*>(d_gate.p),
+                positions, valid, rows, c.T, c.B, c.axes, kHeadDim, c.q_heads, c.kv_heads, page,
+                c.logical_pages, nullptr, nullptr, k_codes, k_scales, v_codes, v_scales,
+                selection, counts, static_cast<__half*>(d_ref.p));
+        } else {
+            reference_sparse_gqa_kernel<__half, false><<<grid, 256, 0, stream>>>(
+                static_cast<const __half*>(d_query.p), static_cast<const __half*>(d_gate.p),
+                positions, valid, rows, c.T, c.B, c.axes, kHeadDim, c.q_heads, c.kv_heads, page,
+                c.logical_pages, static_cast<const __nv_bfloat16*>(d_k.p),
+                static_cast<const __half*>(d_v.p), nullptr, nullptr, nullptr, nullptr, selection,
+                counts, static_cast<__half*>(d_ref.p));
+        }
     } else {
-        reference_sparse_gqa_kernel<__nv_bfloat16><<<grid, 256, 0, stream>>>(
-            static_cast<const __nv_bfloat16*>(d_query.p),
-            static_cast<const __nv_bfloat16*>(d_gate.p), positions, valid, rows, c.T, c.B,
-            c.axes, kHeadDim, c.q_heads, c.kv_heads, page, c.logical_pages,
-            static_cast<const __nv_bfloat16*>(d_k.p), static_cast<const __half*>(d_v.p),
-            selection, counts, static_cast<__nv_bfloat16*>(d_ref.p));
+        if (c.int8) {
+            reference_sparse_gqa_kernel<__nv_bfloat16, true><<<grid, 256, 0, stream>>>(
+                static_cast<const __nv_bfloat16*>(d_query.p),
+                static_cast<const __nv_bfloat16*>(d_gate.p), positions, valid, rows, c.T, c.B,
+                c.axes, kHeadDim, c.q_heads, c.kv_heads, page, c.logical_pages, nullptr, nullptr,
+                k_codes, k_scales, v_codes, v_scales, selection, counts,
+                static_cast<__nv_bfloat16*>(d_ref.p));
+        } else {
+            reference_sparse_gqa_kernel<__nv_bfloat16, false><<<grid, 256, 0, stream>>>(
+                static_cast<const __nv_bfloat16*>(d_query.p),
+                static_cast<const __nv_bfloat16*>(d_gate.p), positions, valid, rows, c.T, c.B,
+                c.axes, kHeadDim, c.q_heads, c.kv_heads, page, c.logical_pages,
+                static_cast<const __nv_bfloat16*>(d_k.p), static_cast<const __half*>(d_v.p),
+                nullptr, nullptr, nullptr, nullptr, selection, counts,
+                static_cast<__nv_bfloat16*>(d_ref.p));
+        }
     }
     cuda_check_last_launch("reference_sparse_gqa_kernel launch");
 
@@ -392,6 +489,34 @@ int main() {
         c.selection[static_cast<std::size_t>(kCapacity) * 0 + 0] = 1;
         c.selection[static_cast<std::size_t>(kCapacity) * 1 + 0] = 1;
         c.selection[static_cast<std::size_t>(kCapacity) * 1 + 1] = 2;
+        c.page_table = permutation_pages(c.logical_pages, 1);
+        failures += run_case(c, stream, arena);
+    }
+
+    {
+        Case c{.label = "prefill tails int8-g64", .activation = DType::BF16, .T = 8, .B = 1,
+               .axes = 1, .seed = 700, .positions = {0, 1, 2, 3, 8, 10, 13, 7},
+               .valid = {8}, .table_rows = {0}, .logical_pages = 2, .physical_pages = 2,
+               .q_heads = 24, .kv_heads = 2, .int8 = true};
+        c.counts     = complete_of(c.positions, c.T, c.B, c.axes);
+        c.selection  = identity_selection(c.T, c.B, c.counts);
+        c.page_table = permutation_pages(c.logical_pages, 1);
+        failures += run_case(c, stream, arena);
+    }
+
+    {
+        Case c{.label = "partial selection int8-g64 fp16", .activation = DType::FP16, .T = 3,
+               .B = 1, .axes = 1, .seed = 800, .positions = {40, 41, 42}, .valid = {3},
+               .table_rows = {0}, .counts = {2, 3, 5}, .logical_pages = 2,
+               .physical_pages = 2, .q_heads = 24, .kv_heads = 2, .int8 = true};
+        const std::int32_t ids[3][5] = {{1, 4, -1, -1, -1}, {0, 2, 7, -1, -1}, {3, 5, 6, 9, 8}};
+        const std::int32_t sizes[3]  = {2, 3, 5};
+        c.selection.assign(static_cast<std::size_t>(kCapacity) * c.T, 0);
+        for (std::int32_t t = 0; t < c.T; ++t) {
+            for (std::int32_t i = 0; i < sizes[t]; ++i) {
+                c.selection[static_cast<std::size_t>(kCapacity) * t + i] = ids[t][i];
+            }
+        }
         c.page_table = permutation_pages(c.logical_pages, 1);
         failures += run_case(c, stream, arena);
     }
