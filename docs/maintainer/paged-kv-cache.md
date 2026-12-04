@@ -261,8 +261,9 @@ codes、FP16 K group-64 scales、FP16 V group-64 scales，index-K 仍是 BF16。
 下 INT8 KV 全 device，host tier 不激活，没有每层 sync/page-in；显式 resident split 时 INT8 host
 tier 的页级 spill/restore 已由单元测试覆盖，且 59K 端到端 decode 已实测：`--kv-resident-tokens
 36864` 下 device 576/4097 page groups、host 3,521、`kv_payload_bytes = 435,474,644`、
-`kv_host_bytes = 1,661,349,888`，cache 23,700 时 hit 0.99964、decode 40.61 tok/s（BF16 同条件
-44.37 tok/s）。INT8 host tier 只在 device KV 上省下约 0.2 GB，最大 cache 23,700 MiB/8,988 pairs；
+`kv_host_bytes = 1,661,349,888`，cache 23,700 时 hit 0.99964、decode 40.61 tok/s（BF16 59K
+cache 22,500 为 44.37 tok/s）。INT8 host tier 只在 device KV 上省下约 0.2 GB，最大 cache
+23,700 MiB/8,988 pairs；
 59K routing union 为 rank1 9,046 pairs，因此 59K 0 miss 不可行。262144 容量下 INT8 host tier 可
 成功分配，但未跑 262144 全长 prefill。
 MTP/DFlash 与 prefix publish/restore 仍假设 2-byte logical page，因此 INT8 与

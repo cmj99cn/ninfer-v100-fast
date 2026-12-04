@@ -952,8 +952,9 @@ figures; the reservation does not include the tail page's token bytes.
 INT8 is not a route to a larger expert cache. The M2 host tier already keeps only a few hundred
 device page groups per rank; the measured 59K INT8 host-tier run keeps 576 of 4097 page groups on
 device (`kv_payload_bytes = 435,474,644`) and the BF16/FP16 host tier keeps the same 576 groups at
-`kv_payload_bytes = 654,889,172`. The INT8 host tier therefore frees only about
-0.2 GB of device memory, and the INT8 full-device payload (1.86 GB) is **larger** than the
+`kv_payload_bytes = 655,061,204` (from
+`profiles/bench/kv-host-tier-m2-5b/bench-host-59000-22500.json`). The INT8 host tier therefore
+frees only about 0.2 GB of device memory, and the INT8 full-device payload (1.86 GB) is **larger** than the
 BF16/FP16 host-tier device KV and consumes more device memory, not less. That headroom is far
 smaller than the expert-cache gap needed for 59K zero-miss.
 
@@ -1287,8 +1288,10 @@ The isolated slot-bank kernel measurement above is the kernel-level evidence.
 The P1 target is the INT8-G64 QSA KV contract plus an honest measurement of what it buys. It is
 **not** a 59K zero-miss acceptance: that target is infeasible with 4-bit experts on 32 GB. Measured
 with 2 × Tesla V100-SXM2 32 GB, `sm_70`, CUDA 12.8, TP2, artifact
-`/home/cmj/models/Qwen3.8-Flash-Next-NInfer/qwen3_8_flash_next.ninfer`, raw evidence under
-`profiles/bench/p1-int8-kv/`. The driver is `build/tests/ninfer_flash_next_engine_bench` through
+`/home/cmj/models/Qwen3.8-Flash-Next-NInfer/qwen3_8_flash_next.ninfer`; INT8 raw evidence is under
+`profiles/bench/p1-int8-kv/` and the BF16 59K comparison is
+`profiles/bench/kv-host-tier-m2-5b/bench-host-59000-22500.json`. The driver is
+`build/tests/ninfer_flash_next_engine_bench` through
 the public Engine; a representative 59K run is
 
 ```bash
@@ -1324,7 +1327,13 @@ tokens) measures:
 | Profile | Cache | Hit rate | Misses | Decode tok/s | TTFT (s) | Device pages | Host pages | `kv_payload_bytes` | `kv_host_bytes` |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | INT8-G64 | 23,700 | 0.99964 | 105 | 40.61 | 361.6 | 576 / 4097 | 3,521 | 435,474,644 | 1,661,349,888 |
-| BF16/FP16 | 22,500 | 0.9937 | — | 44.37 | 359.2 | 576 / 4097 | 3,521 | 654,889,172 | 3,222,011,904 |
+| BF16/FP16 | 22,500 | 0.9937 | 1,850 | 44.37 | 359.2 | 576 / 4097 | 3,521 | 655,061,204 | 3,222,011,904 |
+
+The BF16 row is `profiles/bench/kv-host-tier-m2-5b/bench-host-59000-22500.json`. That 2026-12-03
+capture predates the bench's dynamic `kv_cache` field: its `engine.kv_cache` reads the old fixed
+`"int8"` and `expert_cache_mib` reads `0`. Its BF16 identity is established by the measured
+`kv_payload_bytes ≈ 655M`, `kv_host_bytes ≈ 3.22G` (about twice the INT8 value) and the 8,533-pair
+cache, not by that stale field.
 
 INT8 decode is about 8.5% slower than BF16 at 59K (INT8 QSA dequant plus host-tier synchronization),
 while the host pinned KV bytes roughly halve and the INT8 contract is met. The INT8 host tier
