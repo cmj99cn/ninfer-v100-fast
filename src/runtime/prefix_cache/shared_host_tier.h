@@ -13,13 +13,17 @@
 
 #include "runtime/prefix_cache/host_slab_pool.h"
 
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <span>
+#include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -41,6 +45,28 @@ public:
         std::uint32_t block_tokens = 64;
         std::uint32_t tp = 1;
         std::chrono::milliseconds manifest_ttl{std::chrono::minutes(30)};
+        // Empty disables disk persistence. When set, the creator loads an existing image and
+        // starts the periodic snapshot thread; the explicit save path is used on shutdown.
+        std::string disk_path;
+        // Cap on the persisted payload; 0 = the host tier budget.
+        std::uint64_t disk_capacity_bytes = 0;
+        // Minimum interval between periodic snapshots; 0 = shutdown only.
+        std::uint32_t disk_interval_ms = 300000;
+        std::uint64_t disk_cache_key = 0;
+    };
+    struct DiskSaveResult {
+        bool written = false;
+        std::size_t manifests = 0;
+        std::size_t pages = 0;
+        std::uint64_t bytes = 0;
+        std::string error;
+    };
+    struct DiskLoadResult {
+        bool loaded = false;
+        std::size_t manifests = 0;
+        std::size_t pages = 0;
+        std::size_t skipped_manifests = 0;
+        std::string error;
     };
     struct ManifestView {
         std::uint64_t id = 0;
@@ -61,7 +87,7 @@ public:
 
     static std::shared_ptr<SharedHostTier> create(Config config);
 
-    ~SharedHostTier() override = default;
+    ~SharedHostTier() override;
     SharedHostTier(const SharedHostTier&) = delete;
     SharedHostTier& operator=(const SharedHostTier&) = delete;
 
@@ -79,6 +105,13 @@ public:
     std::uint32_t tp() const noexcept;
     std::size_t block_slab_bytes() const noexcept;
     std::size_t snapshot_slab_bytes() const noexcept;
+
+    // Persist or restore the live tier. `load_disk_image` also starts the periodic snapshot thread
+    // when disk persistence is configured. Both are no-ops when `Config::disk_path` is empty.
+    DiskSaveResult save_disk_image();
+    DiskLoadResult load_disk_image();
+    // Stop the periodic snapshot thread so a shutdown save cannot race a later periodic save.
+    void stop_disk_thread();
 
     // HostPageAllocator overrides: serialize access to the non-thread-safe slab pool.
     [[nodiscard]] prefix_cache::SlabAllocation allocate_block() override;
@@ -128,6 +161,8 @@ private:
     ManifestMap::iterator erase_locked(ManifestMap::iterator it) noexcept;
     void release_pages_locked(const Entry& entry) noexcept;
     std::size_t evict_one_locked() noexcept;
+    void ensure_disk_thread_started();
+    void disk_loop();
 
     Config config_;
     prefix_cache::HostSlabPool pool_;
@@ -138,6 +173,14 @@ private:
     std::uint64_t access_tick_ = 0;
     std::uint64_t block_alloc_failures_ = 0;
     std::uint64_t snapshot_alloc_failures_ = 0;
+
+    std::thread disk_thread_;
+    std::mutex disk_wait_mutex_;
+    std::mutex disk_save_mutex_;
+    std::condition_variable disk_cv_;
+    std::atomic<bool> disk_thread_started_{false};
+    std::atomic<bool> disk_dirty_{false};
+    bool disk_stop_ = false;
 };
 
 } // namespace ninfer

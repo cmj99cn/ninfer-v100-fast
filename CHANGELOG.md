@@ -13,7 +13,28 @@ multi-instance routing against a warm home and surfaces host-cache diagnostics.
 `v0.2.4` (2026-11-13) removes the multi-instance admission stall behind a
 decoding instance. `v0.2.5` (2026-11-13) reports prefix-cache reuse in every
 serving usage payload and fixes the Vision MTP bridge under the FP16 text
-runtime.
+runtime. `v0.2.6` (2026-12-04) makes shared-execution-unit failures observable
+and recoverable and adds optional disk persistence for the multi-instance
+shared host prefix cache.
+
+## [0.2.6] - 2026-12-04
+
+### Added
+
+- Shared-execution-unit failures are now observable and recoverable. `fail_all` logs the cause,
+  device, and in-flight/pending counts; the Engine exposes a sticky `failed()` state; a failed
+  instance leaves pool routing; `/health` returns `503` with `failed_instances`; and admission on an
+  all-failed pool returns `Unavailable` immediately instead of waiting for a permit timeout.
+- `--exit-on-engine-failure` / `--no-exit-on-engine-failure` control crash-only recovery. The
+  default exits a single-Engine server so a supervisor can restart it, and keeps a multi-instance
+  pool up with only the failed instance removed from routing.
+- Optional disk persistence for the multi-instance shared host prefix cache via
+  `--kv-disk-cache FILE`, `--kv-disk-cache-mib N` (default `8192`; `0` uses the host tier budget),
+  and `--kv-disk-cache-interval-ms N` (default `300000`; `0` saves only on graceful shutdown). The
+  image deduplicates page payloads, is keyed to artifact/KV/RoPE/slab/block geometry, restores by
+  remapping pages into fresh local ids, and saves atomically. It requires `--groups >= 2`,
+  `--prefix-cache`, and a nonzero `--host-cache-mib`; a corrupt page or manifest is skipped, a bad
+  header or key discards the file, and an empty selection never overwrites an existing image.
 
 ## [0.2.5] - 2026-11-13
 

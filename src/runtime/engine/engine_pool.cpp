@@ -28,6 +28,8 @@ public:
         return InstanceProbe{.probe = read->first, .capacity = read->second};
     }
 
+    [[nodiscard]] bool failed() const noexcept override { return engine_.failed(); }
+
 private:
     Engine& engine_;
 };
@@ -213,6 +215,8 @@ void EnginePool::normalize_pending() {
 // once and the view never over-admits.
 std::optional<runtime::RouteCandidate> EnginePool::candidate_locked(
     const runtime::PendingRequest& pending, std::uint32_t instance) const {
+    // A failed executor is never a candidate, even when its resident prefix is the warmest.
+    if (views_[instance]->failed()) { return std::nullopt; }
     const auto read = views_[instance]->try_probe(pending.block_hashes);
     if (!read.has_value()) { return std::nullopt; }
     CapacitySnapshot capacity = read->capacity;
@@ -264,6 +268,7 @@ std::uint32_t EnginePool::home_locked(std::span<const std::uint64_t> hashes) con
     std::uint32_t best_instance = 0;
     std::uint32_t best_frontier = 0;
     for (std::uint32_t instance = 0; instance < views_.size(); ++instance) {
+        if (views_[instance]->failed()) { continue; }
         const auto read = views_[instance]->try_probe(hashes);
         if (!read.has_value()) { continue; }
         const std::uint32_t frontier = read->probe.device_frontier;
@@ -326,6 +331,20 @@ PoolHandle EnginePool::admit(runtime::PendingRequest pending,
             // The decision belongs to another waiter; its own call finishes that permit.
             cv_.notify_all();
             continue;
+        }
+        // No candidate exists. If every instance has failed, waiting can only end in a timeout:
+        // report Unavailable now so the caller gets an immediate 503 instead of a queue stall.
+        bool any_healthy = false;
+        for (const auto& view : views_) {
+            if (!view->failed()) {
+                any_healthy = true;
+                break;
+            }
+        }
+        if (!any_healthy) {
+            erase_locked(entry);
+            throw RequestError(RequestErrorKind::Unavailable,
+                               "every engine pool instance has failed");
         }
         const auto now = Clock::now();
         if (now >= entry->deadline) {
@@ -458,6 +477,17 @@ void EnginePool::record_completion(std::uint32_t instance, std::uint64_t prefix_
     if (instance >= completion_by_instance_.size()) { return; }
     completion_by_instance_[instance].prefix_hit_tokens += prefix_hit_tokens;
     completion_by_instance_[instance].manifest_restore_tokens += manifest_restore_tokens;
+}
+
+EnginePool::Health EnginePool::health() const {
+    Health out;
+    for (std::size_t index = 0; index < views_.size(); ++index) {
+        if (views_[index]->failed()) {
+            out.failed = true;
+            out.failed_instances.push_back(static_cast<std::uint32_t>(index));
+        }
+    }
+    return out;
 }
 
 MetricsSnapshot EnginePool::metrics() const {

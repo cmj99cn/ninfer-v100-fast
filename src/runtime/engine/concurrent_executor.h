@@ -214,9 +214,15 @@ public:
         return out;
     }
 
+    // Sticky failure state of the shared execution unit. Read without the execution lock: after
+    // fail_all the worker has returned and no unit is in flight, so a non-blocking read is what
+    // health probes and pool routing need.
+    [[nodiscard]] bool failed() const noexcept { return failed_.load(std::memory_order_acquire); }
+
     // Content-addressed prefix probe through the Program. Takes the execution mutex so the probe
     // reads a settled tree, never the middle of a unit's state transitions.
     [[nodiscard]] PrefixProbe prefix_probe(std::span<const std::uint64_t> hashes) const {
+        if (failed()) { return PrefixProbe{}; }
         std::scoped_lock lock(execution_mutex_);
         return instance_.program->prefix_probe(hashes);
     }
@@ -226,6 +232,10 @@ public:
     // boundary publication the /metrics path uses.
     [[nodiscard]] CapacitySnapshot capacity_snapshot() const {
         CapacitySnapshot out;
+        if (failed()) {
+            out.failed = true;
+            return out;
+        }
         {
             std::scoped_lock lock(execution_mutex_);
             out = instance_.program->capacity_snapshot();
@@ -244,6 +254,11 @@ public:
     // inside the execution lock in the same order as `capture_resource_metrics()`.
     [[nodiscard]] std::optional<std::pair<PrefixProbe, CapacitySnapshot>>
     try_probe_and_capacity(std::span<const std::uint64_t> hashes) const {
+        if (failed()) {
+            CapacitySnapshot out;
+            out.failed = true;
+            return std::make_pair(PrefixProbe{}, out);
+        }
         std::unique_lock lock(execution_mutex_, std::try_to_lock);
         if (!lock.owns_lock()) { return std::nullopt; }
         PrefixProbe probe = instance_.program->prefix_probe(hashes);
@@ -1299,13 +1314,32 @@ private:
         resolve_prefill_step(request, result.owner, cancel_at_boundary);
     }
 
-    void fail_all(std::exception_ptr error) noexcept {
+    void fail_all(std::exception_ptr error, bool report = true) noexcept {
         std::vector<std::shared_ptr<Request>> pending;
+        std::size_t active = 0;
         {
             std::lock_guard lock(queue_mutex_);
-            failed_ = true;
+            failed_.store(true, std::memory_order_release);
             pending.assign(pending_.begin(), pending_.end());
             pending_.clear();
+        }
+        for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
+            if (slots_[lane] != nullptr) { ++active; }
+        }
+        if (report) {
+            // The operator needs the failure cause in the process log: this path is not reachable
+            // from any single request, so without it the only symptom is a silent 503.
+            std::string message = "unknown error";
+            try {
+                if (error != nullptr) { std::rethrow_exception(error); }
+            } catch (const std::exception& exception) {
+                message = exception.what();
+            } catch (...) {}
+            std::fprintf(stderr,
+                         "[engine] fatal: shared execution unit failed on device %d "
+                         "(active=%zu pending=%zu): %s\n",
+                         device_, active, pending.size(), message.c_str());
+            std::fflush(stderr);
         }
         if (prefill_lane_) {
             instance_.request_memory.deactivate();
@@ -1346,7 +1380,9 @@ private:
                 if (stopping_) {
                     lock.unlock();
                     fail_all(std::make_exception_ptr(RequestError(
-                        RequestErrorKind::Unavailable, "inference engine is shutting down")));
+                                 RequestErrorKind::Unavailable,
+                                 "inference engine is shutting down")),
+                             /*report=*/false);
                     return;
                 }
             }
@@ -1430,7 +1466,8 @@ private:
     // capture_resource_metrics(), read (copied) by metrics().
     MetricsSnapshot published_metrics_;
     bool stopping_ = false;
-    bool failed_   = false;
+    // Read by pool routing and health probes from other threads while the worker may be failing.
+    std::atomic<bool> failed_{false};
     std::thread worker_;
 };
 

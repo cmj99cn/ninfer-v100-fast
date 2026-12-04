@@ -12,6 +12,7 @@
 #include <iomanip>
 #include <iostream>
 #include <sstream>
+#include <thread>
 #include <utility>
 
 namespace {
@@ -110,6 +111,46 @@ int main(int argc, char** argv) {
         ninfer::serve::write_console_log(ninfer::serve::ConsoleLogLevel::Info, "warming up...");
         service.warmup();
 
+        if (service.health().failed) {
+            ninfer::serve::write_console_log(ninfer::serve::ConsoleLogLevel::Error,
+                                             "engine failed during warmup");
+            return 1;
+        }
+
+        // Crash-only recovery: a single Engine cannot be rebuilt in-process after a shared-unit
+        // failure (CUDA state, KV arenas and graph captures have no resync contract), so the
+        // default exits and lets the supervisor restart. A multi-instance pool stays up and only
+        // removes the failed instance from routing unless the operator forces exit.
+        const bool exit_on_failure = ninfer::serve::resolve_exit_on_engine_failure(options);
+        std::atomic<bool> server_done{false};
+        std::atomic<bool> engine_failed{false};
+        std::thread failure_monitor;
+        if (exit_on_failure) {
+            failure_monitor = std::thread([&] {
+                while (!server_done.load(std::memory_order_acquire)) {
+                    if (service.health().failed) {
+                        engine_failed.store(true, std::memory_order_release);
+                        ninfer::serve::write_console_log(
+                            ninfer::serve::ConsoleLogLevel::Error,
+                            "engine failure: exiting so the supervisor can restart");
+                        // stop() is a no-op before the accept loop starts; decommission() makes a
+                        // pending listen() return. Retry until the loop is running (stop it) or
+                        // the main thread has observed the shutdown.
+                        for (;;) {
+                            if (server_done.load(std::memory_order_acquire)) { return; }
+                            if (server.running()) {
+                                server.stop();
+                                return;
+                            }
+                            server.decommission();
+                            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                        }
+                    }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+                }
+            });
+        }
+
         g_server.store(&server);
         std::signal(SIGINT, handle_signal);
         std::signal(SIGTERM, handle_signal);
@@ -121,7 +162,10 @@ int main(int argc, char** argv) {
         ninfer::serve::write_console_log(ninfer::serve::ConsoleLogLevel::Info, listening.str());
 
         const bool ok = server.listen();
+        server_done.store(true, std::memory_order_release);
+        if (failure_monitor.joinable()) { failure_monitor.join(); }
         g_server.store(nullptr);
+        if (engine_failed.load(std::memory_order_acquire)) { return 1; }
         if (!ok) {
             ninfer::serve::write_console_log(ninfer::serve::ConsoleLogLevel::Error,
                                              "failed to bind " + options.host + ':' +

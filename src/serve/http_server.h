@@ -34,6 +34,11 @@ public:
     void attach(GenerationService& service);
     bool listen();
     void stop();
+    // For the failure monitor: `running()` reports the accept loop state, and `decommission()`
+    // makes a listen() that has not entered its loop return immediately (stop() is a no-op before
+    // the loop starts).
+    [[nodiscard]] bool running() const { return server_.is_running(); }
+    void decommission() { server_.decommission(); }
 
     [[nodiscard]] const std::string& public_model_id() const noexcept { return public_model_id_; }
 

@@ -3,6 +3,7 @@
 
 #include "targets/qwen3_6/impl/runtime/schedule.h"
 #include "targets/qwen3_6/impl/runtime/yarn_rope.h"
+#include "runtime/prefix_cache/host_tier_disk.h"
 #include "ninfer/ops/gdn_replay.h"
 #include "ninfer/ops/prepare_ragged_prefix.h"
 #include "ninfer/ops/scatter.h"
@@ -635,15 +636,35 @@ ProgramImplCore::ProgramImplCore(const std::array<const LoadedModelData*, kMaxim
                         "prefix cache host budget is too small for one block and one snapshot "
                         "slab");
                 }
+                const std::uint32_t block_tokens = static_cast<std::uint32_t>(
+                    ninfer::prefix_cache::kBlockTokens);
+                const std::uint64_t disk_capacity_bytes =
+                    plan.prefix_cache.disk_cache_mib == 0
+                        ? static_cast<std::uint64_t>(total_bytes)
+                        : static_cast<std::uint64_t>(plan.prefix_cache.disk_cache_mib) *
+                              1024ULL * 1024ULL;
+                const std::uint64_t disk_cache_key =
+                    plan.prefix_cache.disk_cache_path.empty()
+                        ? 0
+                        : ninfer::prefix_cache::disk::compute_cache_key(
+                              options.artifact_path, static_cast<std::uint32_t>(tp),
+                              static_cast<std::uint32_t>(plan.kv_dtype),
+                              static_cast<std::uint32_t>(plan.kv_quant_group),
+                              static_cast<std::uint32_t>(plan.rope_mode), plan.yarn_factor,
+                              plan.yarn_origin, static_cast<std::uint64_t>(block_slab_bytes),
+                              static_cast<std::uint64_t>(snapshot_slab_bytes), block_tokens);
                 shared_tier = SharedHostTier::create(SharedHostTier::Config{
                     .host_bytes          = total_bytes,
                     .block_slab_bytes    = block_slab_bytes,
                     .snapshot_slab_bytes = snapshot_slab_bytes,
                     .block_slabs         = block_count,
                     .snapshot_slabs      = snap_count,
-                    .block_tokens        = static_cast<std::uint32_t>(
-                        ninfer::prefix_cache::kBlockTokens),
+                    .block_tokens        = block_tokens,
                     .tp = static_cast<std::uint32_t>(tp),
+                    .disk_path = plan.prefix_cache.disk_cache_path,
+                    .disk_capacity_bytes = disk_capacity_bytes,
+                    .disk_interval_ms = plan.prefix_cache.disk_cache_interval_ms,
+                    .disk_cache_key = disk_cache_key,
                 });
                 prefix_host_allocator = shared_tier.get();
                 prefix_index->set_shared_host_tier(shared_tier.get());
@@ -653,6 +674,16 @@ ProgramImplCore::ProgramImplCore(const std::array<const LoadedModelData*, kMaxim
                              shared_tier->pinned_bytes() >> 20U,
                              shared_tier->block_slab_count(),
                              shared_tier->snapshot_slab_count());
+                const SharedHostTier::DiskLoadResult loaded = shared_tier->load_disk_image();
+                if (loaded.loaded) {
+                    std::fprintf(stderr,
+                                 "[host-cache] restored disk image: %zu manifests, %zu pages, "
+                                 "%zu skipped\n",
+                                 loaded.manifests, loaded.pages, loaded.skipped_manifests);
+                } else if (!loaded.error.empty() && loaded.error != "no image") {
+                    std::fprintf(stderr, "[host-cache] disk image not restored: %s\n",
+                                 loaded.error.c_str());
+                }
             } else {
                 const std::size_t total_bytes =
                     static_cast<std::size_t>(plan.prefix_cache.host_cache_mib) * 1024U * 1024U;
@@ -1749,7 +1780,9 @@ bool ProgramImplCore::restore_foreign_prefix_hint(SequenceState& sequence,
     const std::uint32_t prompt_tokens = static_cast<std::uint32_t>(prompt.token_ids.size());
     // A tap state image carries only the GDN state, so a zero-token suffix cannot sample the first
     // token; a hint that covers the whole prompt is not usable for restore.
-    if (view->frontier >= prompt_tokens || view->frontier % ninfer::prefix_cache::kBlockTokens != 0) {
+    if (view->frontier >= prompt_tokens ||
+        view->frontier % ninfer::prefix_cache::kBlockTokens != 0 ||
+        view->frontier / ninfer::prefix_cache::kBlockTokens > view->hashes.size()) {
         return false;
     }
 

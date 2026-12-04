@@ -2,19 +2,24 @@
 // retain / release, prefix matching, and eviction. No GPU and no artifact are required.
 
 #include "runtime/prefix_cache/host_slab_pool.h"
+#include "runtime/prefix_cache/host_tier_disk.h"
 #include "runtime/prefix_cache/shared_host_tier.h"
 
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <memory>
 #include <optional>
+#include <string>
 #include <utility>
 #include <vector>
 
 namespace pc = ninfer::prefix_cache;
+namespace disk = ninfer::prefix_cache::disk;
 using ninfer::SharedHostTier;
 
 namespace ninfer {
@@ -466,6 +471,288 @@ int test_pressure_evicts_zero_ref_manifest() {
     return failures;
 }
 
+std::filesystem::path temp_image_path(const char* name) {
+    const std::filesystem::path directory =
+        std::filesystem::temp_directory_path() / "ninfer-host-tier-disk-test";
+    std::error_code ec;
+    std::filesystem::create_directories(directory, ec);
+    const std::filesystem::path path = directory / (std::string(name) + ".img");
+    std::filesystem::remove(path, ec);
+    std::filesystem::remove(path.string() + ".tmp", ec);
+    return path;
+}
+
+SharedHostTier::Config disk_config(const std::filesystem::path& path, std::uint64_t key,
+                                   std::uint64_t capacity = 1 << 20) {
+    SharedHostTier::Config value = config(1 << 20);
+    value.disk_path           = path.string();
+    value.disk_capacity_bytes = capacity;
+    value.disk_interval_ms    = 0;
+    value.disk_cache_key      = key;
+    return value;
+}
+
+void fill_page(SharedHostTier& tier, pc::HostPageId page, unsigned char value) {
+    std::memset(pool(tier).data(page), value, pool(tier).bytes(page));
+}
+
+bool page_holds(SharedHostTier& tier, pc::HostPageId page, unsigned char value) {
+    const auto* data = static_cast<const unsigned char*>(pool(tier).data(page));
+    return data != nullptr && data[0] == value &&
+           data[pool(tier).bytes(page) - 1] == value;
+}
+
+int test_disk_image_roundtrip() {
+    int failures    = 0;
+    const auto path = temp_image_path("roundtrip");
+    auto writer     = SharedHostTier::create(disk_config(path, 0x1122334455667788ULL));
+
+    const pc::HostPageId a_block = allocate_block(*writer);
+    const pc::HostPageId a_state = allocate_snapshot(*writer);
+    const pc::HostPageId b0_block = allocate_block(*writer);
+    const pc::HostPageId b1_block = allocate_block(*writer);
+    const pc::HostPageId b_state = allocate_snapshot(*writer);
+    failures += check(a_block != pc::kInvalidHostPage && a_state != pc::kInvalidHostPage &&
+                          b0_block != pc::kInvalidHostPage &&
+                          b1_block != pc::kInvalidHostPage && b_state != pc::kInvalidHostPage,
+                      "disk roundtrip allocations failed");
+    fill_page(*writer, a_block, 0x11);
+    fill_page(*writer, a_state, 0x21);
+    fill_page(*writer, b0_block, 0x12);
+    fill_page(*writer, b1_block, 0x13);
+    fill_page(*writer, b_state, 0x22);
+    // Production manifests satisfy frontier == block_count * 64.
+    const std::uint64_t a = writer->publish(1, manifest(64, {a_block}, a_state));
+    const std::uint64_t b = writer->publish(1, manifest(128, {b0_block, b1_block}, b_state));
+    failures += check(a != 0 && b != 0, "disk roundtrip publishes failed");
+
+    const SharedHostTier::DiskSaveResult saved = writer->save_disk_image();
+    failures += check(saved.written, "disk image was not written");
+    failures += check(saved.manifests == 2 && saved.pages == 5,
+                      "disk image did not contain both manifests and five pages");
+    failures += check(std::filesystem::exists(path), "disk image file is missing");
+
+    auto reader       = SharedHostTier::create(disk_config(path, 0x1122334455667788ULL));
+    const auto loaded = reader->load_disk_image();
+    failures += check(loaded.loaded && loaded.manifests == 2 && loaded.pages == 5,
+                      "disk image did not restore both manifests");
+
+    const auto deep = reader->match(1, hashes_for(2), 128);
+    failures += check(deep.has_value() && deep->frontier == 128 &&
+                          page_holds(*reader, deep->block_pages.at(0), 0x12) &&
+                          page_holds(*reader, deep->block_pages.at(1), 0x13) &&
+                          page_holds(*reader, deep->state_page, 0x22),
+                      "restored deep manifest has wrong pages");
+    const auto shallow = reader->match(1, hashes_for(1), 64);
+    failures += check(shallow.has_value() && shallow->frontier == 64 &&
+                          page_holds(*reader, shallow->block_pages.at(0), 0x11) &&
+                          page_holds(*reader, shallow->state_page, 0x21),
+                      "restored shallow manifest has wrong pages");
+
+    // The image lists the newest manifest first. Reload it, re-save under a one-manifest cap,
+    // and confirm the restored recency still selects the newer entry.
+    auto recency = SharedHostTier::create(disk_config(path, 0x1122334455667788ULL, 200000));
+    const auto reloaded = recency->load_disk_image();
+    failures += check(reloaded.loaded && reloaded.manifests == 2,
+                      "recency reload did not restore both manifests");
+    const auto resaved = recency->save_disk_image();
+    failures += check(resaved.written && resaved.manifests == 1,
+                      "recency re-save did not keep exactly one manifest");
+    auto final_reader = SharedHostTier::create(disk_config(path, 0x1122334455667788ULL, 200000));
+    const auto final_loaded = final_reader->load_disk_image();
+    failures += check(final_loaded.loaded && final_loaded.manifests == 1 &&
+                          final_reader->match(1, hashes_for(2), 128).has_value() &&
+                          !final_reader->match(1, hashes_for(1), 64).has_value(),
+                      "restored recency was inverted across a reload");
+
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+    return failures;
+}
+
+int test_disk_image_key_mismatch() {
+    int failures    = 0;
+    const auto path = temp_image_path("key");
+    auto writer     = SharedHostTier::create(disk_config(path, 1));
+    const pc::HostPageId block = allocate_block(*writer);
+    const pc::HostPageId state = allocate_snapshot(*writer);
+    failures += check(block != pc::kInvalidHostPage && state != pc::kInvalidHostPage,
+                      "key mismatch allocations failed");
+    failures += check(writer->publish(1, manifest(64, {block}, state)) != 0,
+                      "key mismatch publish failed");
+    failures += check(writer->save_disk_image().written, "key mismatch image was not written");
+
+    auto reader       = SharedHostTier::create(disk_config(path, 2));
+    const auto loaded = reader->load_disk_image();
+    failures += check(!loaded.loaded && loaded.manifests == 0,
+                      "an image with a different cache key was restored");
+    failures += check(loaded.error == "cache key mismatch",
+                      "cache key mismatch was not reported");
+
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+    return failures;
+}
+
+int test_disk_image_capacity() {
+    int failures    = 0;
+    const auto path = temp_image_path("capacity");
+    auto writer     = SharedHostTier::create(disk_config(path, 7, 200000));
+
+    const pc::HostPageId a_block = allocate_block(*writer);
+    const pc::HostPageId a_state = allocate_snapshot(*writer);
+    const pc::HostPageId b0_block = allocate_block(*writer);
+    const pc::HostPageId b1_block = allocate_block(*writer);
+    const pc::HostPageId b_state = allocate_snapshot(*writer);
+    failures += check(a_block != pc::kInvalidHostPage && a_state != pc::kInvalidHostPage &&
+                          b0_block != pc::kInvalidHostPage &&
+                          b1_block != pc::kInvalidHostPage && b_state != pc::kInvalidHostPage,
+                      "capacity test allocations failed");
+    failures += check(writer->publish(1, manifest(64, {a_block}, a_state)) != 0 &&
+                          writer->publish(1, manifest(128, {b0_block, b1_block}, b_state)) != 0,
+                      "capacity test publishes failed");
+
+    const SharedHostTier::DiskSaveResult saved = writer->save_disk_image();
+    failures += check(saved.written && saved.manifests == 1,
+                      "capacity did not limit the image to the newest manifest");
+
+    auto reader       = SharedHostTier::create(disk_config(path, 7, 200000));
+    const auto loaded = reader->load_disk_image();
+    failures += check(loaded.loaded && loaded.manifests == 1,
+                      "capacity-limited image did not restore one manifest");
+    failures += check(!reader->match(1, hashes_for(1), 64).has_value(),
+                      "a manifest dropped by the capacity was restored");
+    failures += check(reader->match(1, hashes_for(2), 128).has_value(),
+                      "the newest manifest was not restored");
+
+    const auto tiny       = temp_image_path("tiny");
+    auto tiny_writer      = SharedHostTier::create(disk_config(tiny, 8, 1024));
+    const pc::HostPageId tb = allocate_block(*tiny_writer);
+    const pc::HostPageId ts = allocate_snapshot(*tiny_writer);
+    failures += check(tb != pc::kInvalidHostPage && ts != pc::kInvalidHostPage,
+                      "tiny capacity allocations failed");
+    failures += check(tiny_writer->publish(1, manifest(64, {tb}, ts)) != 0,
+                      "tiny capacity publish failed");
+    const SharedHostTier::DiskSaveResult tiny_saved = tiny_writer->save_disk_image();
+    failures += check(!tiny_saved.written && !std::filesystem::exists(tiny),
+                      "a capacity too small for one manifest still wrote an image");
+
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+    std::filesystem::remove(tiny, ec);
+    return failures;
+}
+
+void append_bytes(std::vector<std::uint8_t>& out, const void* data, std::size_t bytes) {
+    const auto* cursor = static_cast<const std::uint8_t*>(data);
+    out.insert(out.end(), cursor, cursor + bytes);
+}
+
+// A CRC-valid image whose manifest frontier disagrees with its block count must be skipped: the
+// frontier-driven restore would otherwise index past `hashes`.
+int test_disk_image_rejects_bad_frontier() {
+    int failures    = 0;
+    const auto path = temp_image_path("bad-frontier");
+    const std::uint64_t key = 0xABCDEF0123456789ULL;
+    const SharedHostTier::Config cfg = disk_config(path, key);
+    const std::size_t block_bytes = cfg.block_slab_bytes;
+    const std::size_t snap_bytes  = cfg.snapshot_slab_bytes;
+    std::vector<std::uint8_t> block(block_bytes, 0x11);
+    std::vector<std::uint8_t> snap(snap_bytes, 0x22);
+
+    disk::PageRecord block_record{};
+    block_record.kind  = static_cast<std::uint32_t>(disk::PageKind::Block);
+    block_record.bytes = block_bytes;
+    block_record.crc   = disk::crc32(0, block.data(), block.size());
+    disk::PageRecord snap_record{};
+    snap_record.kind  = static_cast<std::uint32_t>(disk::PageKind::Snapshot);
+    snap_record.bytes = snap_bytes;
+    snap_record.crc   = disk::crc32(0, snap.data(), snap.size());
+
+    disk::ManifestRecord manifest{};
+    manifest.frontier    = 128;  // block_count is 1, so 128 != 1 * block_tokens
+    manifest.block_count = 1;
+    manifest.state_page  = 1;
+    std::vector<std::uint8_t> body(sizeof(std::uint32_t) + sizeof(std::uint64_t));
+    const std::uint32_t block_index = 0;
+    const std::uint64_t hash        = hash_for(0);
+    std::memcpy(body.data(), &block_index, sizeof block_index);
+    std::memcpy(body.data() + sizeof block_index, &hash, sizeof hash);
+    disk::ManifestRecord zero = manifest;
+    zero.crc = 0;
+    manifest.crc = disk::crc32(disk::crc32(0, &zero, sizeof zero), body.data(), body.size());
+
+    disk::Header header{};
+    std::memcpy(header.magic, disk::kMagic, sizeof header.magic);
+    header.version             = disk::kVersion;
+    header.header_bytes        = sizeof(disk::Header);
+    header.cache_key           = key;
+    header.tp                  = cfg.tp;
+    header.block_tokens        = cfg.block_tokens;
+    header.block_slab_bytes    = block_bytes;
+    header.snapshot_slab_bytes = snap_bytes;
+    header.block_page_count    = 1;
+    header.snapshot_page_count = 1;
+    header.manifest_count      = 1;
+    header.payload_bytes       = block_bytes + snap_bytes;
+    header.page_table_crc =
+        disk::crc32(disk::crc32(0, &block_record, sizeof block_record), &snap_record,
+                    sizeof snap_record);
+    header.manifest_crc =
+        disk::crc32(disk::crc32(0, &manifest, sizeof manifest), body.data(), body.size());
+    header.total_bytes = sizeof(disk::Header) + sizeof block_record + block_bytes +
+                         sizeof snap_record + snap_bytes + sizeof manifest + body.size();
+
+    std::vector<std::uint8_t> image;
+    append_bytes(image, &header, sizeof header);
+    append_bytes(image, &block_record, sizeof block_record);
+    append_bytes(image, block.data(), block.size());
+    append_bytes(image, &snap_record, sizeof snap_record);
+    append_bytes(image, snap.data(), snap.size());
+    append_bytes(image, &manifest, sizeof manifest);
+    append_bytes(image, body.data(), body.size());
+    {
+        std::ofstream out(path, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(image.data()),
+                  static_cast<std::streamsize>(image.size()));
+    }
+
+    auto reader       = SharedHostTier::create(disk_config(path, key));
+    const auto loaded = reader->load_disk_image();
+    failures += check(!loaded.loaded && loaded.manifests == 0 && loaded.skipped_manifests == 1,
+                      "an inconsistent frontier manifest was restored");
+
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+    return failures;
+}
+
+int test_disk_image_geometry_mismatch() {
+    int failures    = 0;
+    const auto path = temp_image_path("geometry");
+    auto writer     = SharedHostTier::create(disk_config(path, 9));
+    const pc::HostPageId block = allocate_block(*writer);
+    const pc::HostPageId state = allocate_snapshot(*writer);
+    failures += check(block != pc::kInvalidHostPage && state != pc::kInvalidHostPage,
+                      "geometry mismatch allocations failed");
+    failures += check(writer->publish(1, manifest(64, {block}, state)) != 0,
+                      "geometry mismatch publish failed");
+    failures += check(writer->save_disk_image().written,
+                      "geometry mismatch image was not written");
+
+    SharedHostTier::Config changed = disk_config(path, 9);
+    changed.block_slab_bytes       = 32 * 1024;
+    changed.block_slabs            = 16;
+    auto reader                    = SharedHostTier::create(changed);
+    const auto loaded              = reader->load_disk_image();
+    failures += check(!loaded.loaded && loaded.error == "geometry mismatch",
+                      "an image with different slab geometry was restored");
+
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+    return failures;
+}
+
 } // namespace
 
 int main() {
@@ -480,6 +767,11 @@ int main() {
     failures += test_allocation_failure_counter();
     failures += test_no_cross_owner_eviction();
     failures += test_pressure_evicts_zero_ref_manifest();
+    failures += test_disk_image_roundtrip();
+    failures += test_disk_image_key_mismatch();
+    failures += test_disk_image_capacity();
+    failures += test_disk_image_rejects_bad_frontier();
+    failures += test_disk_image_geometry_mismatch();
     if (failures == 0) {
         std::printf("All shared-host-tier unit tests passed.\n");
         return 0;

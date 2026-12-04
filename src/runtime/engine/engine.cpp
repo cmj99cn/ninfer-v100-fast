@@ -460,6 +460,20 @@ RuntimeStats Engine::runtime_stats() const {
         impl_->executor);
 }
 
+bool Engine::failed() const noexcept {
+    if (impl_ == nullptr) { return true; }
+    return std::visit(
+        [](const auto& executor) -> bool {
+            using Executor = std::remove_cvref_t<decltype(executor)>;
+            if constexpr (std::is_same_v<Executor, std::monostate>) {
+                return true;
+            } else {
+                return executor->failed();
+            }
+        },
+        impl_->executor);
+}
+
 MetricsSnapshot Engine::metrics() const {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
     return std::visit(

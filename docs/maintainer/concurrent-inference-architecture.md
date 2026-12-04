@@ -752,6 +752,13 @@ block 边界上且该边界存在 state snapshot 就能复用。它不是 token 
 未命中时仍回退到上面的 retained/rewrite-checkpoint 逻辑。参见
 `docs/maintainer/hybrid-prefix-cache-plan.md`。
 
+多实例池可选的 `--kv-disk-cache` 把同一共享 host tier 的 manifest 镜像落盘：文件按 page 去重
+保存完整 payload，末尾 manifest 表引用 page 序号；启动时校验 artifact/KV/RoPE/slab/block
+`cache_key`，重新分配本地 page id 后 `publish` 并释放镜像引用。保存按命中时间与 frontier 选
+manifest，用 `.tmp` + fsync + rename 原子替换；周期保存与优雅退出保存由同一 mutex 串行化，退出
+flush 必须在 `EnginePool` 销毁前完成。它不改变 device KV、private host slab、admission 或调度
+语义，未启用时行为完全不变。
+
 block snapshot 捕获的是 **prefill 路径**产生的 state image；tap frontier 按
 `lcm(prefill_chunk, kBlockTokens)` 对齐，保证恢复后的 suffix 仍落在全局 prefill chunk 网格上。
 non-speculative（`SpeculativeBackend::None`）与 MTP 请求计划**不再恢复** rewrite
@@ -1336,9 +1343,13 @@ active slot/state:   admission ──────────── model finish
 retained state:                                 optional ───── eviction/reuse
 ```
 
-GPU execution 或 state-integrity failure 属于 Engine-wide failure：停止 admission，active 和 queued
-requests 以 unavailable/failure 结束，重新创建 Engine 后才能恢复 serving。Scheduler 不猜测 failed
-shared round 中某一行可以安全继续。
+GPU execution 或 state-integrity failure 属于 Engine-wide failure：`fail_all` 停止 admission，active 和
+queued requests 以 unavailable 结束，失败状态是 sticky 的（`Engine::failed()`），该实例不再作为 pool 的
+路由候选；Scheduler 不猜测 failed shared round 中某一行可以安全继续。失败实例只由进程重建恢复：
+单 Engine 服务默认在检测到失败后退出（`--exit-on-engine-failure` 的 `Auto` 语义），由 supervisor 重启；
+`--groups > 1` 默认保持进程运行、只把失败实例移出路由，`--exit-on-engine-failure` 可强制整进程退出。
+`/health` 在任一实例失败后返回 503 并列出 `failed_instances`，全部实例失败时 admission 立即返回
+Unavailable（而不是等待 permit 超时）。
 
 ---
 

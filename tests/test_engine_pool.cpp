@@ -69,12 +69,16 @@ public:
     }
 
     void set_free_pages(std::uint32_t free_pages) noexcept { free_pages_ = free_pages; }
+    void set_failed(bool failed) noexcept { failed_ = failed; }
+
+    [[nodiscard]] bool failed() const noexcept override { return failed_; }
 
 private:
     std::uint32_t max_concurrency_;
     std::uint32_t free_pages_;
     std::uint32_t device_frontier_;
     bool readable_;
+    bool failed_ = false;
 };
 
 EnginePool::GroupOptions group(int device) {
@@ -331,6 +335,83 @@ void test_mid_unit_instance_is_skipped() {
     check(pool.permits_held() == 1, "the permit was not held on the readable instance");
 }
 
+// A failed instance is not a routing candidate even when its resident prefix is the warmest: the
+// pool must route around it instead of deterministically pinning a session to a dead executor.
+void test_failed_instance_is_skipped() {
+    EnginePool::Options options;
+    options.groups                  = {group(0), group(1)};
+    options.global_pending_requests = 16;
+
+    auto failed_view = std::make_unique<FakeView>(2, 67, 8192);
+    auto healthy     = std::make_unique<FakeView>(2, 67, 0);
+    FakeView* failed_ptr = failed_view.get();
+    std::vector<std::unique_ptr<PoolInstanceView>> views;
+    views.push_back(std::move(failed_view));
+    views.push_back(std::move(healthy));
+    EnginePool pool(options, std::move(views));
+
+    failed_ptr->set_failed(true);
+    const auto deadline = Clock::now() + std::chrono::seconds(10);
+    PoolHandle routed = pool.admit(pending(67, 0, false), deadline);
+    check(routed.instance() == 1, "admission routed to a failed instance");
+    check(pool.permits_held() == 1, "the permit was not held on the healthy instance");
+}
+
+// When every instance has failed, admission reports Unavailable immediately instead of waiting for
+// a permit that can never come and then reporting a queue timeout.
+void test_all_failed_is_unavailable() {
+    EnginePool::Options options;
+    options.groups                  = {group(0), group(1)};
+    options.global_pending_requests = 16;
+
+    auto first_view  = std::make_unique<FakeView>(1, 67);
+    auto second_view = std::make_unique<FakeView>(1, 67);
+    FakeView* first  = first_view.get();
+    FakeView* second = second_view.get();
+    std::vector<std::unique_ptr<PoolInstanceView>> views;
+    views.push_back(std::move(first_view));
+    views.push_back(std::move(second_view));
+    EnginePool pool(options, std::move(views));
+
+    first->set_failed(true);
+    second->set_failed(true);
+
+    const auto started = Clock::now();
+    bool unavailable   = false;
+    try {
+        (void)pool.admit(pending(67, 0, false), Clock::now() + std::chrono::seconds(10));
+    } catch (const RequestError& error) {
+        unavailable = error.kind() == RequestErrorKind::Unavailable;
+    }
+    check(unavailable, "admission on an all-failed pool did not report Unavailable");
+    check(std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - started) <
+              std::chrono::milliseconds(500),
+          "admission waited for a permit on an all-failed pool");
+    check(pool.pending_count() == 0, "the failed-pool request stayed in the global queue");
+}
+
+// The pool health view names exactly the failed instances so /health can report them.
+void test_health_reports_failed_instances() {
+    EnginePool::Options options;
+    options.groups                  = {group(0), group(1)};
+    options.global_pending_requests = 16;
+
+    auto first_view  = std::make_unique<FakeView>(1, 67);
+    auto second_view = std::make_unique<FakeView>(1, 67);
+    FakeView* second = second_view.get();
+    std::vector<std::unique_ptr<PoolInstanceView>> views;
+    views.push_back(std::move(first_view));
+    views.push_back(std::move(second_view));
+    EnginePool pool(options, std::move(views));
+
+    check(!pool.health().failed, "a healthy pool reported failure");
+    second->set_failed(true);
+    const EnginePool::Health health = pool.health();
+    check(health.failed, "a pool with a failed instance reported healthy");
+    check(health.failed_instances == std::vector<std::uint32_t>{1},
+          "health did not name the failed instance");
+}
+
 } // namespace
 
 int main() {
@@ -341,6 +422,9 @@ int main() {
     test_permit_timeout_is_queue_timeout();
     test_warm_home_reserves_net_pages();
     test_mid_unit_instance_is_skipped();
+    test_failed_instance_is_skipped();
+    test_all_failed_is_unavailable();
+    test_health_reports_failed_instances();
     if (failures == 0) { std::cout << "ok\n"; }
     return failures == 0 ? 0 : 1;
 }

@@ -1082,8 +1082,11 @@ void PrefixIndex::finish_snapshot_restore(SnapshotId id, bool ok) noexcept {
 
 bool PrefixIndex::import_foreign(const ForeignView& view) {
     if (shared_tier_ == nullptr || view.manifest_id == 0) { return false; }
+    // A published manifest has exactly `frontier / kBlockTokens` block nodes. Rejecting any other
+    // relation here keeps `anchor.depth + 1 == frontier / kBlockTokens` for downstream add_snapshot.
     if (view.frontier == 0 || view.hashes.empty() || view.hashes.size() != view.block_pages.size() ||
-        view.state_page == kInvalidHostPage) {
+        view.state_page == kInvalidHostPage || view.frontier % kBlockTokens != 0 ||
+        view.frontier / kBlockTokens != view.hashes.size()) {
         return false;
     }
     const auto existing = foreign_records_.find(view.manifest_id);

@@ -281,8 +281,12 @@ void HttpServer::register_routes() {
             }
         });
 
-    server_.Get("/health", [](const httplib::Request&, httplib::Response& res) {
-        res.set_content(nlohmann::json{{"status", "ok"}}.dump(), "application/json");
+    server_.Get("/health", [this](const httplib::Request&, httplib::Response& res) {
+        const ServiceHealth health =
+            service_ != nullptr ? service_->health() : ServiceHealth{};
+        const auto [status, body] = health_response(health);
+        res.status                = status;
+        res.set_content(body, "application/json");
     });
     server_.Get("/metrics", [this](const httplib::Request& req, httplib::Response& res) {
         handle_metrics(req, res);

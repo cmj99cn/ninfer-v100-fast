@@ -6,6 +6,7 @@
 
 #include "ninfer/engine.h"
 #include "runtime/engine/engine_pool.h"
+#include "serve/health.h"
 #include "serve/request.h"
 #include "serve/serve_options.h"
 #include "serve/tool_call_parser.h"
@@ -108,6 +109,7 @@ public:
     [[nodiscard]] ninfer::MetricsSnapshot metrics() const;
     [[nodiscard]] ninfer::MediaCacheSummary media_cache_summary() const;
     [[nodiscard]] ninfer::ModelSamplingDefaults sampling_defaults() const;
+    [[nodiscard]] ServiceHealth health() const;
 
     [[nodiscard]] PreparedRequest prepare(const GenerationRequest& req,
                                           std::function<bool()> is_cancelled = {}) const;

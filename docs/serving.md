@@ -72,8 +72,29 @@ affinity and queue-head aging. The default HTTP worker count is
 
 `--prefix-cache --host-cache-mib N` allocates one process-wide pinned host tier shared by every
 instance. A family with `--host-cache-mib 0` or without `--prefix-cache` keeps only the device
-tier, so cross-instance manifest restore is unavailable. Multi-instance serving supports MTP or no
-draft; `--groups > 1` with `--spec dflash` is rejected at startup. A full queue reports HTTP 429
+tier, so cross-instance manifest restore is unavailable.
+
+`--kv-disk-cache FILE` opts the same pool into persisting that shared host tier to a single image
+file, so a restarted process can restore prefix manifests without recomputing them. It requires
+`--prefix-cache`, a nonzero `--host-cache-mib`, and `--groups >= 2`; the single-Engine path keeps
+its private host slab pool and rejects the flag. The image stores deduplicated full page payloads
+plus per-manifest page references, is keyed to the artifact, TP width, KV dtype/group, RoPE
+settings, slab geometry, and block size, and rejects any mismatch instead of restoring foreign
+state. Pages are remapped to fresh local ids on load; a corrupt manifest is skipped, a page whose
+payload fails its CRC invalidates the manifests that reference it, and a bad header, cache key, or
+page-table checksum discards the whole file. Restored manifests must satisfy
+`frontier == block_count * block_tokens`. Saves are atomic (`FILE.tmp`, fsync, rename,
+parent-directory fsync); each process must use its own path.
+
+`--kv-disk-cache-mib N` caps the bytes selected for one image (default `8192`; `0` uses the host
+tier budget). Selection is newest-first by manifest hit time, then frontier. A save with no
+eligible manifest, or with a cap too small for even one, is a no-op and leaves any existing image
+in place. `--kv-disk-cache-interval-ms N` sets the periodic save interval (default `300000`; `0`
+saves only on graceful shutdown). The shutdown flush runs before the pool is destroyed so manifests
+are still live; a crash does not write an image.
+
+Multi-instance serving supports MTP or no draft; `--groups > 1` with `--spec dflash` is rejected
+at startup. A full queue reports HTTP 429
 `server_overloaded`; an expired queue or preparation deadline reports HTTP 503
 `request_queue_timeout`. Capacity rejections from a routed Engine keep their existing error path
 after the permit is returned.
@@ -137,7 +158,7 @@ INT8 KV). `--kv-dtype int8` is mandatory at that window.
 
 | Method and path | Behavior |
 |---|---|
-| `GET /health` | process health |
+| `GET /health` | `200 {"status":"ok"}`; `503 {"status":"failed","failed_instances":[...]}` after a shared execution unit fails |
 | `GET /metrics` | live device, KV-tier, host-cache, per-instance, and scheduler metrics |
 | `GET /v1/models` | configured OpenAI model alias |
 | `GET /v1/models/{id}` | lookup of the configured alias |
@@ -149,6 +170,15 @@ INT8 KV). `--kv-dtype int8` is mandatory at that window.
 | `GET /v1/responses/{id}/input_items` | list that Response's normalized input Items |
 | `POST /v1/messages` | Anthropic-style message generation |
 | `POST /v1/messages/count_tokens` | checkpoint-native expanded input-token count |
+
+A shared execution-unit failure (CUDA error, exhausted device allocation, Program state
+inconsistency) is Engine-wide and sticky: in-flight and queued requests end with `Unavailable`, the
+instance leaves pool routing, and `/health` reports `503` with the failed instance indices until the
+process is restarted. A single-Engine server exits by default so a supervisor can restart it; a
+multi-instance pool stays up and isolates the failed instance unless `--exit-on-engine-failure` is
+passed. When every instance has failed, new requests receive `503` immediately instead of waiting
+for a permit timeout. `--no-exit-on-engine-failure` keeps even a single-Engine process alive for
+diagnosis (it will not serve again).
 
 ## Metrics
 
@@ -659,6 +689,9 @@ curl http://127.0.0.1:8080/v1/models \
 | `--no-prefix-reuse` | disable compatible-prefix caching | prefix reuse on |
 | `--prefix-cache` | enable the hybrid content-addressed prefix cache (block-granular KV reuse plus GDN state snapshots; device tier, optionally backed by pinned host RAM) | off |
 | `--host-cache-mib N` | pinned host RAM for the prefix-cache pool; only used with `--prefix-cache`; `0` is device-only | `0` |
+| `--kv-disk-cache FILE` | persist the shared host tier's prefix manifests to one atomic image and restore on startup; requires `--groups >= 2`, `--prefix-cache`, and a nonzero `--host-cache-mib` | off |
+| `--kv-disk-cache-mib N` | per-image byte cap for the disk prefix-cache image; `0` uses the host tier budget | `8192` |
+| `--kv-disk-cache-interval-ms N` | periodic disk-image save interval; `0` saves only on graceful shutdown | `300000` |
 | `--no-thinking` | disable thinking by default | thinking on |
 | `--preserve-thinking` | preserve closed-turn assistant reasoning by default | off |
 | `--chat-template-kwargs JSON` | default chat-template options as a JSON object; supported keys are `preserve_thinking` (bool), `enable_thinking` (bool), and `reasoning_effort` (`none`\|`minimal`\|`low`\|`medium`\|`high`\|`xhigh`\|`max`, folded onto `low`\|`medium`\|`xhigh` like the request field); it overrides `--no-thinking`/`--preserve-thinking` for the keys it names, and requests can still override each field; a default effort combined with disabled thinking is a startup error | unset |

@@ -1,6 +1,7 @@
 #include "serve/generation_service.h"
 
 #include "product/media_acquire/acquire.h"
+#include "runtime/prefix_cache/shared_host_tier.h"
 #include "serve/console_log.h"
 #include "serve/tool_call_parser.h"
 #include "serve/translate.h"
@@ -254,6 +255,9 @@ ninfer::EngineOptions GenerationService::make_engine_options(const std::vector<i
     engine_options.media_preprocess_threads = options_.media_preprocess_threads;
     engine_options.prefix_cache.enabled     = options_.prefix_cache_enabled;
     engine_options.prefix_cache.host_cache_mib = options_.host_cache_mib;
+    engine_options.prefix_cache.disk_cache_path = options_.kv_disk_cache_path;
+    engine_options.prefix_cache.disk_cache_mib = options_.kv_disk_cache_mib;
+    engine_options.prefix_cache.disk_cache_interval_ms = options_.kv_disk_cache_interval_ms;
     return engine_options;
 }
 
@@ -309,6 +313,21 @@ GenerationService::~GenerationService() {
     }
     assert(pool_->permits_held() == 0);
     assert(pool_->pending_count() == 0);
+    // Persist the shared host tier before engines retire their manifests; retire_owner() drops
+    // zero-ref manifests, so a save after pool_.reset() would only see an empty tier.
+    if (const std::shared_ptr<SharedHostTier> tier = pool_->shared_host_tier()) {
+        tier->stop_disk_thread();
+        const SharedHostTier::DiskSaveResult saved = tier->save_disk_image();
+        if (saved.written) {
+            write_console_log(ConsoleLogLevel::Info,
+                              "host cache image saved: " + std::to_string(saved.manifests) +
+                                  " manifests, " + std::to_string(saved.pages) + " pages, " +
+                                  std::to_string(saved.bytes >> 20U) + " MiB");
+        } else if (!saved.error.empty() && saved.error != "no manifests to persist") {
+            write_console_log(ConsoleLogLevel::Warning,
+                              "host cache image not saved: " + saved.error);
+        }
+    }
     pool_.reset();
 }
 
@@ -330,6 +349,18 @@ ninfer::RuntimeStats GenerationService::runtime_stats() const {
 
 ninfer::MetricsSnapshot GenerationService::metrics() const {
     return pool_ != nullptr ? pool_->metrics() : engine_->metrics();
+}
+
+ServiceHealth GenerationService::health() const {
+    if (pool_ != nullptr) {
+        const EnginePool::Health pool_health = pool_->health();
+        return ServiceHealth{.failed = pool_health.failed,
+                             .failed_instances = pool_health.failed_instances};
+    }
+    ServiceHealth out;
+    out.failed = engine_->failed();
+    if (out.failed) { out.failed_instances.push_back(0); }
+    return out;
 }
 
 ninfer::MediaCacheSummary GenerationService::media_cache_summary() const {

@@ -16,7 +16,7 @@
 
 ## 发布版本
 
-当前版本：**v0.2.5（2026-11-13）**（首个公开版本 v0.1.0，2026-10-27）。版本说明与已知限制见 [`CHANGELOG.md`](CHANGELOG.md)。
+当前版本：**v0.2.6（2026-12-04）**（首个公开版本 v0.1.0，2026-10-27）。版本说明与已知限制见 [`CHANGELOG.md`](CHANGELOG.md)。
 
 ---
 
@@ -82,7 +82,7 @@ decode/prefill 性能回退（详见“速度”节）。
 
 ---
 
-## 当前进度（v0.2.5，截至 2026-11-13）
+## 当前进度（v0.2.6，截至 2026-12-04）
 
 本版本在 v0.1.0 之上完成 FP16 text runtime，修复 BFCL 多轮质量，消除 FP16 路径的
 decode/prefill 回退，修复 FP16 text runtime 下 Vision 请求的 scatter dtype 失败
@@ -90,7 +90,9 @@ decode/prefill 回退，修复 FP16 text runtime 下 Vision 请求的 scatter dt
 P2P 使能崩溃。v0.2.3 修复多实例下温暖 home 被 reuse-blind gross 页账单挤出，补齐
 host tier 容量公式与分配失败指标；v0.2.4 消除多实例接纳被解码实例执行锁卡死——候选改为
 非阻塞读取，忙实例本轮跳过，请求留在全局 pending 队列；v0.2.5 在 OpenAI/Anthropic usage
-上报前缀缓存复用，并修复 FP16 文本运行时下视觉 MTP 桥接的 rmsnorm dtype 崩溃。第三方已在
+上报前缀缓存复用，并修复 FP16 文本运行时下视觉 MTP 桥接的 rmsnorm dtype 崩溃。v0.2.6 让共享
+执行单元失败可观测、可恢复（`/health` 503、失败实例移出路由、`--exit-on-engine-failure`），并
+为多实例共享 host prefix cache 增加可选的 `--kv-disk-cache` 原子镜像持久化与重启恢复。第三方已在
 8×V100-SXM2-32GB 上完成 4 卡 `2×TP2` 池与 8 卡机双池并存的端到端验证。BFCL `multi_turn_base` 全量：**no-spec 86/200 = 43.0%、
 MTP-3 87/200 = 43.5%**。MTP-3 decode 四点
 （262144 上下文、INT8 KV、FP16-embedding 制品）：**104.7 / 98.9 / 109.6 / 98.1 tok/s**。
@@ -332,7 +334,8 @@ TP4（四卡 16GB legacy 回归）把 `--tp 2 --devices 0,1` 换成 `--tp 4 --de
 
 同一进程可以启动多个 Engine，各占一组互不重叠的卡，共享一份只读 artifact mmap 与一份 pinned
 host prefix-KV tier；device 权重与 device KV 仍每实例私有。host tier 只保存 prefix-cache 的
-完整 64-token block 和 snapshot，不是所有活跃请求的 KV；没有磁盘 KV tier 或 KV offload。
+完整 64-token block 和 snapshot，不是所有活跃请求的 KV；默认没有磁盘 KV tier 或 KV offload，
+可选的 `--kv-disk-cache FILE` 只把共享 host tier 的 prefix manifest 镜像持久化（默认关闭）。
 前端只有一个 OpenAI/Anthropic 入口，`EnginePool` 按前缀命中、空闲容量和 aging 路由到实例，
 不是简单轮询。`--group-devices` 用分号分组；省略 `--tp` 时由组宽推断。每实例的
 `--max-concurrency` 与 `--kv-capacity` 独立配置，`--global-pending-requests` 是共享等待队列
@@ -415,7 +418,8 @@ curl http://127.0.0.1:9010/v1/chat/completions \
   }'
 ```
 
-兼容 `/v1/chat/completions`（含 `tools` 函数调用）与 `/v1/models`。健康检查：`GET /health`。
+兼容 `/v1/chat/completions`（含 `tools` 函数调用）与 `/v1/models`。健康检查：`GET /health`
+（正常返回 200；共享执行单元失败后返回 503 并列出 `failed_instances`）。
 
 ### 环境变量（调优/排障）
 
@@ -436,7 +440,7 @@ curl http://127.0.0.1:9010/v1/chat/completions \
 
 - **Vision**：当前自转换 NVFP4 制品包含 Vision；GGUF Q4_K_M 制品拒绝 `--vision`；多实例 Vision（2×TP1）与 TP2 Vision 均已通过真实集成测试。
 - 多实例：2×TP1 通过真实集成测试；4 卡 `2×TP2` 已由第三方在 8×V100-SXM2-32GB 上端到端验证（Vision、MTP、前缀复用、OpenAI/Anthropic、8 并发），8 卡机上两个独立 4 卡池并存也已验证；单池 8×TP1/4×TP2/2×TP4 与 4×TP1 仍未验证，8 卡单池为社区/非契约。4×TP1 与 8×TP1 需要 32GB 卡，16GB V100 放不下一份完整的 27B 权重。
-- KV 只有每实例 device KV 和进程共享的 pinned host prefix-KV 两级；没有磁盘 KV tier、KV offload 或全局活跃 KV 池。
+- KV 只有每实例 device KV 和进程共享的 pinned host prefix-KV 两级；没有通用磁盘 KV tier、KV offload 或全局活跃 KV 池。可选的 `--kv-disk-cache` 只持久化共享 host tier 的 prefix manifest 镜像，默认关闭。
 - prefix cache 修复后未做长时间浸泡测试；超高压并发下的缓存行为仍在观察。
 - **BFCL 全量 200 条：ninfer no-spec 43.0%（86/200）、MTP-3 43.5%（87/200）**。本轮修复了 tool-call 参数类型、NVFP4 QPN 除数、prefix-reuse 的 rewrite checkpoint 复用，以及 FP16 的 gating/prefill 性能与数值路径；同一 server 重跑已可复现（见“质量”节）。
 
@@ -480,7 +484,7 @@ A Tesla V100 inference engine based on NInfer: single-process TP2 (TP4 remains a
 
 ## Release
 
-Current release: **v0.2.5 (2026-11-13)** (first public release v0.1.0, 2026-10-27). See [`CHANGELOG.md`](CHANGELOG.md) for release notes and known limitations.
+Current release: **v0.2.6 (2026-12-04)** (first public release v0.1.0, 2026-10-27). See [`CHANGELOG.md`](CHANGELOG.md) for release notes and known limitations.
 
 ---
 
@@ -548,7 +552,7 @@ See [`TEMP_WORKAROUNDS.md`](TEMP_WORKAROUNDS.md) for all temporary changes and r
 
 ---
 
-## Current Status (v0.2.5, as of 2026-11-13)
+## Current Status (v0.2.6, as of 2026-12-04)
 
 This version adds the FP16 text runtime on top of v0.1.0, fixes BFCL multi-turn quality,
 removes the FP16 path's decode/prefill regression, fixes the Vision `scatter` dtype
@@ -558,7 +562,10 @@ warm-home routing against the reuse-blind gross page bill and adds the host-tier
 formula and allocation-failure metrics; v0.2.4 removes the multi-instance admission stall
 behind a decoding instance by reading each candidate non-blockingly and skipping a busy
 instance for that round; v0.2.5 reports prefix-cache reuse in the OpenAI and Anthropic usage
-payloads and fixes the Vision MTP bridge rmsnorm dtype crash under the FP16 text runtime.
+payloads and fixes the Vision MTP bridge rmsnorm dtype crash under the FP16 text runtime. v0.2.6
+makes shared-execution-unit failures observable and recoverable (`/health` 503, failed instances
+leaving routing, `--exit-on-engine-failure`) and adds optional `--kv-disk-cache` atomic image
+persistence and restart restore for the multi-instance shared host prefix cache.
 Third-party validation completed a 4-card `2×TP2` pool and an 8-card host running two such pools
 side by side. BFCL `multi_turn_base`, full 200:
 **no-spec 86/200 = 43.0%, MTP-3 87/200 = 43.5%**. MTP-3 decode at four points (262144 context, INT8 KV, FP16-embedding artifact):
@@ -826,7 +833,8 @@ For TP4 (four GPUs, legacy 4×16GB regression), replace `--tp 2 --devices 0,1` w
 One process can serve several Engines, each on a disjoint device group, sharing one read-only
 artifact mmap and one pinned host prefix-KV tier; device weights and device KV remain private. The
 host tier stores only complete 64-token prefix-cache blocks and snapshots, not all active KV; there
-is no disk KV tier or KV offload. The single OpenAI/Anthropic frontend routes through `EnginePool`
+is no disk KV tier or KV offload by default, and the optional `--kv-disk-cache FILE` only persists
+that shared host tier's prefix manifests (off by default). The single OpenAI/Anthropic frontend routes through `EnginePool`
 by prefix hit, free capacity, and aging, not simple round-robin. `--group-devices` separates groups
 with semicolons and `--tp` is inferred from the group width when omitted. `--max-concurrency` and
 `--kv-capacity` are per instance; `--global-pending-requests` bounds the shared queue (default 16).
@@ -915,7 +923,7 @@ curl http://127.0.0.1:9010/v1/chat/completions \
   }'
 ```
 
-Compatible with `/v1/chat/completions` (including `tools` function calling) and `/v1/models`. Health check: `GET /health`.
+Compatible with `/v1/chat/completions` (including `tools` function calling) and `/v1/models`. Health check: `GET /health` (200 while healthy; 503 with `failed_instances` after a shared execution unit fails).
 
 ### Environment Variables (tuning/troubleshooting)
 
@@ -936,7 +944,7 @@ Compatible with `/v1/chat/completions` (including `tools` function calling) and 
 
 - **Vision**: the current self-converted NVFP4 artifact includes Vision; the GGUF Q4_K_M artifact rejects `--vision`; multi-instance Vision (2×TP1) and TP2 Vision have both passed real integration tests.
 - Multi-instance: 2×TP1 has passed a real integration test; the 4-card 2×TP2 profile passed third-party end-to-end validation on an 8×V100-SXM2-32GB host (Vision, MTP, prefix reuse, OpenAI/Anthropic, 8 concurrent), and the same host ran two independent 4-card pools side by side. Single-pool 8xTP1/4xTP2/2xTP4 and 4xTP1 remain unverified; the single-pool 8-card profiles are community/out-of-contract. 4×TP1 and 8×TP1 require 32GB cards; a 16GB V100 cannot hold one full 27B copy.
-- KV has two tiers only: per-instance device KV and the process-shared pinned host prefix-KV tier. There is no disk KV tier, KV offload, or global active-KV pool.
+- KV has two tiers only: per-instance device KV and the process-shared pinned host prefix-KV tier. There is no general disk KV tier, KV offload, or global active-KV pool; the optional `--kv-disk-cache` only persists that shared host tier's prefix manifests and is off by default.
 - After the prefix-cache fix, no long soak test has been run; cache behavior under very high concurrency is still being observed.
 - **BFCL full 200: ninfer no-spec 43.0% (86/200), MTP-3 43.5% (87/200)**. This round fixed tool-call argument typing, the NVFP4 QPN divisor, the rewrite-checkpoint prefix reuse, and the FP16 gating/prefill performance and numerical paths; same-server reruns are now reproducible (see the “Quality” section).
 

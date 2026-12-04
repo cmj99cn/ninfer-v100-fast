@@ -329,6 +329,10 @@ ninfer_add_test(ninfer_serve_options_test
 ninfer_add_test(ninfer_metrics_format_test
   SOURCES test_metrics_format.cpp
   LIBRARIES ninfer_serve)
+# Host-only: no artifact, no device. /health status code and body for a healthy and failed process.
+ninfer_add_test(ninfer_serve_health_test
+  SOURCES test_serve_health.cpp
+  LIBRARIES ninfer_serve)
 # Host-only: no artifact, no device. `--rope native|yarn` parsing on BOTH product front ends plus
 # the effective-context-ceiling resolution and its accept/reject matrix. The CLI parser is
 # compiled in directly because apps/ninfer is an executable, not a library.

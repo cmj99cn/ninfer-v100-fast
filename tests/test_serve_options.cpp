@@ -459,6 +459,70 @@ int main() {
                           pool_controls.fairness_aging_ms == 250,
                       "pool/HTTP scheduling options did not reach serving options");
 
+    const ServeOptions exit_defaults = parse({"ninfer-serve", "model.ninfer"});
+    failures += check(exit_defaults.exit_on_engine_failure == ExitOnEngineFailure::Auto,
+                      "engine-failure exit policy is not Auto by default");
+    failures += check(resolve_exit_on_engine_failure(exit_defaults),
+                      "a single-group server should exit on a fatal engine failure by default");
+
+    const ServeOptions exit_pool = parse({"ninfer-serve", "model.ninfer", "--groups", "2"});
+    failures += check(!resolve_exit_on_engine_failure(exit_pool),
+                      "a multi-instance pool should stay up and isolate a failed instance by default");
+
+    const ServeOptions exit_forced =
+        parse({"ninfer-serve", "model.ninfer", "--groups", "2", "--exit-on-engine-failure"});
+    failures += check(exit_forced.exit_on_engine_failure == ExitOnEngineFailure::Always &&
+                          resolve_exit_on_engine_failure(exit_forced),
+                      "--exit-on-engine-failure did not force process restart in a pool");
+
+    const ServeOptions exit_off =
+        parse({"ninfer-serve", "model.ninfer", "--no-exit-on-engine-failure"});
+    failures += check(exit_off.exit_on_engine_failure == ExitOnEngineFailure::Never &&
+                          !resolve_exit_on_engine_failure(exit_off),
+                      "--no-exit-on-engine-failure did not disable process restart");
+
+    const ServeOptions disk_defaults =
+        parse({"ninfer-serve", "model.ninfer", "--groups", "2", "--tp", "1", "--devices", "0,1",
+               "--prefix-cache", "--host-cache-mib", "1024", "--kv-disk-cache", "/tmp/kv.img"});
+    failures += check(disk_defaults.kv_disk_cache_path == "/tmp/kv.img" &&
+                          disk_defaults.kv_disk_cache_mib == 8192 &&
+                          disk_defaults.kv_disk_cache_interval_ms == 300000,
+                      "disk cache defaults were not applied");
+
+    const ServeOptions disk_tuned =
+        parse({"ninfer-serve", "model.ninfer", "--groups", "2", "--tp", "1", "--devices", "0,1",
+               "--prefix-cache", "--host-cache-mib", "1024", "--kv-disk-cache", "/tmp/kv.img",
+               "--kv-disk-cache-mib", "4096", "--kv-disk-cache-interval-ms", "0"});
+    failures += check(disk_tuned.kv_disk_cache_mib == 4096 &&
+                          disk_tuned.kv_disk_cache_interval_ms == 0,
+                      "explicit disk cache tuning was ignored");
+
+    auto disk_rejected = [](std::vector<std::string> arguments) {
+        try {
+            (void)parse(std::move(arguments));
+            return false;
+        } catch (const std::invalid_argument&) {
+            return true;
+        }
+    };
+    failures += check(
+        disk_rejected({"ninfer-serve", "model.ninfer", "--prefix-cache", "--host-cache-mib",
+                       "1024", "--kv-disk-cache", "/tmp/kv.img"}),
+        "--kv-disk-cache was accepted without a multi-instance pool");
+    failures += check(
+        disk_rejected({"ninfer-serve", "model.ninfer", "--groups", "2", "--tp", "1", "--devices",
+                       "0,1", "--host-cache-mib", "1024", "--kv-disk-cache", "/tmp/kv.img"}),
+        "--kv-disk-cache was accepted without --prefix-cache");
+    failures += check(
+        disk_rejected({"ninfer-serve", "model.ninfer", "--groups", "2", "--tp", "1", "--devices",
+                       "0,1", "--prefix-cache", "--kv-disk-cache", "/tmp/kv.img"}),
+        "--kv-disk-cache was accepted without a host tier");
+    failures += check(
+        disk_rejected({"ninfer-serve", "model.ninfer", "--groups", "2", "--tp", "1", "--devices",
+                       "0,1", "--prefix-cache", "--host-cache-mib", "1024",
+                       "--kv-disk-cache-mib", "4096"}),
+        "--kv-disk-cache-mib was accepted without --kv-disk-cache");
+
     if (failures == 0) { std::cout << "ok\n"; }
     return failures == 0 ? 0 : 1;
 }

@@ -19,6 +19,12 @@ inline constexpr std::size_t kDefaultMaxRequestBytes      = 384ULL << 20;
 inline constexpr std::size_t kDefaultResponseStoreRecords = 1024;
 inline constexpr std::size_t kDefaultResponseStoreBytes   = 256ULL << 20;
 
+enum class ExitOnEngineFailure {
+    Auto,   // single Engine exits (crash-only); a multi-instance pool stays up
+    Always, // exit the process after any instance fails, for a supervisor to restart
+    Never,  // keep serving: failed instances leave routing and /health reports them
+};
+
 struct ServeOptions {
     bool help_requested = false;
     std::string artifact_path;
@@ -67,6 +73,15 @@ struct ServeOptions {
     bool allow_prefix_reuse = true;
     bool prefix_cache_enabled = false; // --prefix-cache: enable hybrid content-addressed prefix cache
     std::uint32_t host_cache_mib = 0;  // --host-cache-mib: pinned host RAM for the prefix pool
+    // --kv-disk-cache: persist the shared host tier to a disk image. Requires a multi-instance
+    // pool (--groups >= 2) because the single-Engine path has no manifest table to persist.
+    std::string kv_disk_cache_path;
+    std::uint32_t kv_disk_cache_mib = 8192;        // 0 = same budget as the host tier
+    std::uint32_t kv_disk_cache_interval_ms = 300000; // 0 = save on graceful shutdown only
+    // --exit-on-engine-failure / --no-exit-on-engine-failure. Auto exits a single-Engine server
+    // (crash-only recovery under a supervisor) and keeps a multi-instance pool up so only the
+    // failed instance leaves routing.
+    ExitOnEngineFailure exit_on_engine_failure = ExitOnEngineFailure::Auto;
     bool enable_thinking =
         true; // default thinking mode for the generation prompt (--no-thinking opts out)
     bool preserve_thinking = false;
@@ -87,6 +102,8 @@ struct ServeOptions {
 };
 
 ServeOptions parse_serve_options(int argc, char** argv);
+// Auto: exit only when the process owns one Engine. Always/Never override that.
+[[nodiscard]] bool resolve_exit_on_engine_failure(const ServeOptions& options) noexcept;
 std::string resolve_public_model_id(const ServeOptions& options,
                                     std::string_view artifact_model_id);
 std::string serve_usage_text(const char* argv0);

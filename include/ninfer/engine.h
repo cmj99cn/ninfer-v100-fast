@@ -116,6 +116,10 @@ public:
     [[nodiscard]] RuntimeStats runtime_stats() const;
     [[nodiscard]] MetricsSnapshot metrics() const;
 
+    // Sticky: the shared execution unit failed and this Engine cannot serve again. In-flight and
+    // queued requests were completed with Unavailable; the process should be restarted to recover.
+    [[nodiscard]] bool failed() const noexcept;
+
     // Content-addressed prefix residency for a prepared prompt: the longest block-aligned prefix
     // this Engine's local device tree holds resident, plus the longest prefix the shared host tier
     // has a live manifest for. The returned probe is a copy of the frontier/id values; it holds no

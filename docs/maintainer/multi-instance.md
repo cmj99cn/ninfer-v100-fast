@@ -15,7 +15,8 @@
   executor。
 - KV 只有两级：每 Engine 私有的 device KV，以及启用 host tier 时进程共享的 pinned host
   prefix-KV。host tier 只保存完整 64-token prefix block 和 snapshot，不是所有活跃请求的 KV；
-  没有磁盘 KV tier、KV offload 或全局活跃 KV 池。artifact mmap 是权重，不属于 KV 缓存。
+  默认没有磁盘 KV tier、KV offload 或全局活跃 KV 池。可选的 `--kv-disk-cache` 只把该共享
+  host tier 的 manifest 镜像落盘，默认关闭。artifact mmap 是权重，不属于 KV 缓存。
 - 前端只有一个 OpenAI/Anthropic 入口；`EnginePool` 是所有请求唯一的 admission 队列。
 
 非目标：多进程/多机、运行中抢占或迁移、运行期改变组数或卡数、同进程混合 TP 宽度、TP8。
@@ -36,6 +37,9 @@
 | `--affinity-slack-tokens N` | idle home 的软黏性加分（token） | `2048` |
 | `--fairness-aging-ms N` | 队头 aging 阈值 | `1000` |
 | `--host-cache-mib N` | 进程共享 pinned host tier 预算；需与 `--prefix-cache` 一起使用 | `0` |
+| `--kv-disk-cache FILE` | 将共享 host tier 的 prefix manifest 持久化为单个原子镜像并在启动时恢复；需 `--groups >= 2`、`--prefix-cache` 且 `--host-cache-mib > 0` | 关 |
+| `--kv-disk-cache-mib N` | 单镜像字节上限；`0` 使用 host tier 预算 | `8192` |
+| `--kv-disk-cache-interval-ms N` | 周期落盘间隔；`0` 仅在优雅退出时保存 | `300000` |
 
 `--group-devices` 与 `--devices` 同时给出时必须一致；设备不能重复。单组路径保持原有
 `--tp`/`--devices` 语义，`--groups 1` 不构造 pool。
@@ -158,6 +162,32 @@ committed decode tok/s、客户端 TTFT、MTP acceptance（来自 `--request-log
 与目标 URL，不发请求、不写文件。三份 8 卡 profile 只是可复现配置，容量、pinned host 预算和
 吞吐尚未实测；不得把 2 卡或单实例数据当作 8 卡验收。
 
+### 2.2 磁盘镜像（可选）
+
+`--kv-disk-cache FILE` 只作用于多实例池的 `SharedHostTier`。单 Engine（`--groups 1`）仍使用私有
+`HostSlabPool`，没有 manifest 表，启动时直接拒绝该参数。镜像是一个文件：`Header` + 按 page
+去重的 `PageRecord` 与 payload + 末尾 manifest 表（每条 manifest 引用 page 序号并带自身 hash）。
+保存按 manifest 的最近命中时间降序、再按 frontier 降序选取，跳过超出 `--kv-disk-cache-mib`
+的 manifest；不完整的 manifest 丢弃。`0` 表示使用 host tier 预算。没有可用 manifest、或预算连
+一个都放不下时不写文件，避免空镜像覆盖旧缓存。
+
+写入是原子替换：`FILE.tmp`、`0600`、`fsync`、`rename`，再 `fsync` 父目录（父目录由本模块创建时
+为 `0700`）。每个进程必须使用不同的镜像路径；两个进程共用同一路径会互相覆盖。
+
+恢复校验 magic/version、`cache_key`、TP、block size、slab 字节数和文件总长；header 或
+`cache_key` 不符则整文件丢弃。页表 CRC 不符同样整文件丢弃；单个页 payload CRC 不符时该页不可用，
+引用它的 manifest 被跳过。每条 manifest 有独立 CRC，坏的逐条跳过；另外校验
+`frontier == block_count × block_tokens`（生产发布的不变式），不一致的 manifest 也跳过，避免恢复
+后按 frontier 索引越界。page id 是进程本地的，恢复时重新分配并 remap，然后 `publish` 并释放镜像
+持有的 source 引用。`cache_key` 覆盖 artifact 路径/大小/mtime、TP、KV dtype 与 group、RoPE 模式与
+YaRN 参数、block/snapshot slab 字节数和 block token 数。
+
+周期线程在 `--kv-disk-cache-interval-ms`（默认 `300000`，`0` 关闭周期）触发；`publish()` 只置
+dirty，保存由 `disk_save_mutex` 串行化。优雅退出时 `GenerationService` 在 `pool_.reset()` **之前**
+停止线程并保存，因为销毁池会释放零引用 manifest；崩溃不写镜像。保存期间被选中的 manifest 会被
+临时钉住、不可淘汰；host tier 已满且镜像很大时，这可能短暂增加 slab 分配失败，但不会丢数据。
+线程停止是幂等的，`tier` 析构只做兜底 join；生命周期方法按单线程调用。
+
 ## 3. 共享边界与所有权
 
 | 对象 | 所有权 |
@@ -242,6 +272,27 @@ committed decode tok/s、客户端 TTFT、MTP acceptance（来自 `--request-log
 
 v1 只发布完整 64-token 边界的 Tap snapshot；partial-tail 或没有完整 continuation state 的前缀
 不进入共享 manifest。
+
+### 5.1 失败隔离与进程恢复
+
+- `fail_all` 之后实例的失败状态是 sticky：它不再参与路由，`/health` 返回 503 并列出
+  `failed_instances`；全部实例失败时 admission 立即返回 Unavailable，而不是等待 permit 超时。
+- 多实例进程默认不因单实例失败退出，其余实例继续服务；单 Engine 服务默认退出，交由
+  `systemd Restart=on-failure` 等 supervisor 重启。`--exit-on-engine-failure` 强制池也退出，
+  `--no-exit-on-engine-failure` 强制单实例也保留进程（仅供诊断，实例不会恢复服务）。
+- 需要强故障隔离时，把每个实例部署为独立进程（一实例一进程），由 supervisor 分别重启。
+  单进程多实例仍共享地址空间，段错误或 CUDA 上下文损坏会带走整个进程。
+- 升级/重启建议滚动进行：逐实例停止并从路由中移除，避免整池同时冷启动。
+
+一实例一进程的 supervisor 示例（每个进程 `--groups 1`，失败后 `Auto` 退出并由 systemd 拉起）：
+
+```ini
+[Service]
+ExecStart=/opt/ninfer/bin/ninfer-serve /models/qwen3_8_27b_nvfp4.ninfer \
+  --devices 0,1 --tp 2 --port 8000 --prefix-cache --host-cache-mib 98304
+Restart=on-failure
+RestartSec=5
+```
 
 ## 6. 指标
 
@@ -351,8 +402,8 @@ MTP acceptance、queue wait、free KV pages、host tier 实际分配量，以及
 
 - 不抢占、不迁移正在 prefill/decode 的请求；只在新请求 admission 时改变 placement。
 - 多组不支持 DFlash；`--groups > 1 --spec dflash` 在启动时拒绝。
-- 一个实例段错误会带走整个进程；本设计不提供进程级隔离。
+- 一个实例段错误会带走整个进程；单进程多实例不提供进程级隔离。需要隔离时按“一实例一进程”部署。
 - Vision 的 device 权重仍按实例私有，每个实例各持一份。
-- KV 只有 device KV 和 pinned host prefix-KV 两级；没有磁盘 KV tier、KV offload 或全局活跃
-  KV 池。
+- KV 只有 device KV 和 pinned host prefix-KV 两级；没有通用磁盘 KV tier、KV offload 或全局
+  活跃 KV 池。可选的 `--kv-disk-cache` 只持久化共享 host tier 的 prefix manifest 镜像，默认关闭。
 - 运行时不能改变组数、每实例 lane 数或 host tier 预算。

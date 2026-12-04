@@ -63,6 +63,10 @@ public:
     // than wait behind its execution lock.
     [[nodiscard]] virtual std::optional<InstanceProbe>
     try_probe(std::span<const std::uint64_t> hashes) const = 0;
+
+    // Sticky executor failure. A failed instance is never a routing candidate and is reported by
+    // the pool health view.
+    [[nodiscard]] virtual bool failed() const noexcept { return false; }
 };
 
 // One applied admission decision: a lane plus the decision's net `reserved_pages` on one instance,
@@ -181,6 +185,15 @@ public:
                                    std::chrono::steady_clock::time_point pending_deadline = {});
 
     [[nodiscard]] MetricsSnapshot metrics() const;
+
+    // Process health: `failed` is true when at least one instance's shared execution unit has
+    // failed; `failed_instances` names them in instance order. A failed instance keeps its lane
+    // reservations until its handles are destroyed, but is never routed a new request.
+    struct Health {
+        bool failed = false;
+        std::vector<std::uint32_t> failed_instances;
+    };
+    [[nodiscard]] Health health() const;
 
     [[nodiscard]] const std::vector<std::unique_ptr<Engine>>& engines() const noexcept {
         return engines_;

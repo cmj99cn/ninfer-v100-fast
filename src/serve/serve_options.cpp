@@ -213,7 +213,10 @@ std::string serve_usage_text(const char* argv0) {
            "[--kv-dtype bf16|int8|iq4nl] [--spec mtp|dflash --draft-tokens N] "
            "[--default-max-tokens N] "
              "[--vision] [--cuda-graph|--no-cuda-graph] [--no-prefix-reuse] [--prefix-cache] "
-              "[--host-cache-mib N] [--lm-head-draft] [--no-thinking] [--preserve-thinking] "
+              "[--host-cache-mib N] [--kv-disk-cache FILE [--kv-disk-cache-mib N] "
+              "[--kv-disk-cache-interval-ms N]] "
+              "[--exit-on-engine-failure|--no-exit-on-engine-failure] "
+              "[--lm-head-draft] [--no-thinking] [--preserve-thinking] "
             "[--chat-template-kwargs JSON] [--cors] "
            "[--temperature F] [--top-p F] [--top-k N] [--min-p F] [--presence-penalty F] "
            "[--frequency-penalty F] [--seed N] [--greedy]\n"
@@ -242,7 +245,15 @@ std::string serve_usage_text(const char* argv0) {
             "       KV blocks and state snapshots across requests sharing a prompt prefix, even when\n"
             "       earlier context was rewritten between turns. --host-cache-mib N adds a pinned\n"
             "       host-RAM tier (N MiB) so evicted blocks and snapshots survive device pressure;\n"
-            "       0 keeps the cache device-only.\n"
+            "       0 keeps the cache device-only. --kv-disk-cache FILE persists the shared host\n"
+            "       tier (requires --groups >= 2) so prefix KV survives a restart; it is written\n"
+            "       on graceful shutdown and, with --kv-disk-cache-interval-ms > 0, periodically.\n"
+            "       --kv-disk-cache-mib caps the image (default 8192; 0 = host-tier budget).\n"
+            "       --exit-on-engine-failure exits the process after a fatal shared-execution-unit\n"
+            "       failure so a supervisor restarts it; --no-exit-on-engine-failure keeps a\n"
+            "       multi-instance pool up and only removes the failed instance from routing. The\n"
+            "       default exits a single-Engine server and keeps a pool up. /health returns 503\n"
+            "       with the failed instance indices while any instance is down.\n"
             "       --preserve-thinking retains closed-turn assistant reasoning in later prompts\n"
             "       --chat-template-kwargs sets default chat-template options as a JSON object, e.g.\n"
             "       '{\"preserve_thinking\": true, \"reasoning_effort\": \"low\"}'. Supported keys are\n"
@@ -305,6 +316,8 @@ ServeOptions parse_serve_options(int argc, char** argv) {
     bool preserve_thinking_explicit  = false;
     bool enable_thinking_explicit    = false;
     bool cuda_graph_explicit         = false;
+    bool kv_disk_cache_mib_explicit  = false;
+    bool kv_disk_cache_interval_explicit = false;
     std::string chat_template_kwargs;
     if (argc >= 2 && (std::string(argv[1]) == "--help" || std::string(argv[1]) == "-h")) {
         options.help_requested = true;
@@ -460,6 +473,25 @@ ServeOptions parse_serve_options(int argc, char** argv) {
         } else if (arg == "--host-cache-mib") {
             options.host_cache_mib = static_cast<std::uint32_t>(
                 parse_nonnegative_int(require_value("--host-cache-mib"), "host-cache-mib"));
+        } else if (arg == "--kv-disk-cache") {
+            options.kv_disk_cache_path = require_value("--kv-disk-cache");
+            if (options.kv_disk_cache_path.empty()) {
+                throw std::invalid_argument("--kv-disk-cache must not be empty");
+            }
+        } else if (arg == "--kv-disk-cache-mib") {
+            options.kv_disk_cache_mib = static_cast<std::uint32_t>(
+                parse_nonnegative_int(require_value("--kv-disk-cache-mib"),
+                                      "kv-disk-cache-mib"));
+            kv_disk_cache_mib_explicit = true;
+        } else if (arg == "--kv-disk-cache-interval-ms") {
+            options.kv_disk_cache_interval_ms = static_cast<std::uint32_t>(
+                parse_nonnegative_int(require_value("--kv-disk-cache-interval-ms"),
+                                      "kv-disk-cache-interval-ms"));
+            kv_disk_cache_interval_explicit = true;
+        } else if (arg == "--exit-on-engine-failure") {
+            options.exit_on_engine_failure = ExitOnEngineFailure::Always;
+        } else if (arg == "--no-exit-on-engine-failure") {
+            options.exit_on_engine_failure = ExitOnEngineFailure::Never;
         } else if (arg == "--lm-head-draft") {
             options.speculative.proposal_head = ProposalHead::Optimized;
         } else if (arg == "--no-thinking") {
@@ -609,6 +641,24 @@ ServeOptions parse_serve_options(int argc, char** argv) {
             static_cast<std::size_t>(options.groups) * static_cast<std::size_t>(options.tp)) {
         throw std::invalid_argument("--group-devices must cover exactly --groups * --tp devices");
     }
+    if (options.kv_disk_cache_path.empty() &&
+        (kv_disk_cache_mib_explicit || kv_disk_cache_interval_explicit)) {
+        throw std::invalid_argument(
+            "--kv-disk-cache-mib / --kv-disk-cache-interval-ms require --kv-disk-cache");
+    }
+    if (!options.kv_disk_cache_path.empty()) {
+        if (!options.prefix_cache_enabled) {
+            throw std::invalid_argument("--kv-disk-cache requires --prefix-cache");
+        }
+        if (options.host_cache_mib == 0) {
+            throw std::invalid_argument("--kv-disk-cache requires --host-cache-mib > 0");
+        }
+        if (options.groups <= 1) {
+            throw std::invalid_argument(
+                "--kv-disk-cache requires --groups >= 2 (the shared host tier owns the manifest "
+                "table)");
+        }
+    }
     if (options.pending_timeout_ms == 0) {
         throw std::invalid_argument("--pending-timeout-ms must be positive");
     }
@@ -631,6 +681,15 @@ ServeOptions parse_serve_options(int argc, char** argv) {
         }
     }
     return options;
+}
+
+bool resolve_exit_on_engine_failure(const ServeOptions& options) noexcept {
+    switch (options.exit_on_engine_failure) {
+        case ExitOnEngineFailure::Always: return true;
+        case ExitOnEngineFailure::Never: return false;
+        case ExitOnEngineFailure::Auto: return options.groups <= 1;
+    }
+    return false;
 }
 
 std::string resolve_public_model_id(const ServeOptions& options,

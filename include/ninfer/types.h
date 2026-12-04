@@ -104,6 +104,15 @@ struct PrefixCacheOptions {
     std::uint32_t min_gap        = 0;
     // Pinned host RAM for the prefix pool in MiB. Zero = device-only (M1).
     std::uint32_t host_cache_mib = 0;
+    // Optional disk image of the shared host tier. Empty disables persistence. Only the
+    // multi-instance shared tier supports it; the single-Engine private pool has no manifest
+    // table to persist. The image is written on graceful shutdown and, when
+    // `disk_cache_interval_ms` is positive, periodically after new manifests are published.
+    std::string disk_cache_path;
+    // Cap on the persisted image payload in MiB. Zero = same budget as the host tier.
+    std::uint32_t disk_cache_mib = 0;
+    // Minimum interval between periodic snapshots. Zero = shutdown only.
+    std::uint32_t disk_cache_interval_ms = 300000;
 };
 
 struct LoadProgress {
@@ -678,6 +687,9 @@ struct CapacitySnapshot {
     std::uint32_t max_context = 0;
     std::uint32_t prefill_chunk = 0;
     double recent_prefill_tps = 0.0;
+    // Sticky: the shared execution unit failed and this Engine cannot serve again. A failed Engine
+    // is not a routing candidate and is reported by /health.
+    bool failed = false;
 };
 
 // Hybrid prefix cache residency. Device snapshot slots are the on-device state images; the host

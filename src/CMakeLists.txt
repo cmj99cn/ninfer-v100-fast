@@ -35,6 +35,8 @@ add_library(ninfer_core STATIC
   runtime/prefix_cache/tap_planner.cpp
   runtime/prefix_cache/host_page_allocator.h
   runtime/prefix_cache/host_slab_pool.cpp
+  runtime/prefix_cache/host_tier_disk.cpp
+  runtime/prefix_cache/host_tier_disk.h
   runtime/prefix_cache/shared_host_tier.cpp
   runtime/prefix_cache/shared_host_tier.h)
 ninfer_internal_includes(ninfer_core)
@@ -445,6 +447,7 @@ if(NINFER_BUILD_SERVE)
     serve/tool_call_parser.cpp
     serve/translate.cpp
     serve/console_log.cpp
+    serve/health.cpp
     serve/generation_service.cpp
     serve/request_log.cpp
     serve/metrics_format.cpp
