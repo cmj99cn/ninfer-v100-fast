@@ -889,10 +889,11 @@ preserves the target's own figure instead of replacing it with the capacity-curv
 `MemorySummary::kv_cache` reports `Int8Group64` when that profile is selected.
 
 With `EngineOptions.kv_resident_tokens == 0` (the default) the INT8 cache is full-device and the
-per-layer host tier is inactive. A resident split still works for INT8 because each
-`QsaPageCache` carries all four planes (K/V codes plus K/V scales) and its spill/restore copies
-them verbatim; MTP/DFlash and prefix caching remain rejected with INT8 KV until M4, since those
-paths still copy 2-byte logical pages.
+per-layer host tier is inactive. The page-cache plumbing for a resident split with INT8 is
+implemented: each `QsaPageCache` carries all four planes (K/V codes plus K/V scales) and its
+spill/restore copies them verbatim. Only page-level spill/restore and page-cache construction are
+verified here; an end-to-end host-tier INT8 decode is left to Task 3. MTP/DFlash and prefix caching
+remain rejected with INT8 KV until M4, since those paths still copy 2-byte logical pages.
 
 ### 11.2 GDN state
 
@@ -936,20 +937,29 @@ The host-side figure in `MemorySummary` is the process peak RSS; the artifact vo
 mapped, so only touched pages count. The full-model acceptance run measured 13,498,761,216 B of
 host RSS. The automatic profile leaves about 1.9 GiB of the 32 GiB device below the plan's
 reservation; the automatic expert cache still fits its 16.2 GB target, so its pair capacity is
-unchanged, but the 12-layer KV residency is now part of the startup account against which an
-explicit `--expert-cache-mib` budget is checked.
+unchanged, but the 12-layer KV residency is part of the startup account; an explicit
+`--expert-cache-mib` budget is still admitted against the measured post-construction free bytes.
 
-The table above is the BF16/FP16 KV profile and remains the default. With `--kv-dtype int8` the
-full-device KV reservation falls to `4097 × 454,656 ≈ 1,862,725,632 B (≈ 1.73 GiB)` per rank
-instead of the BF16/FP16 sequence payload, freeing roughly 1.5 GiB per rank. From that geometry the
-startup account is approximately weights 4.98 GB + experts 25.17 GB + KV 1.86 GB + workspace
-1.3 GB ≈ 33.3 GB per rank for an explicit `--expert-cache-mib 24000` (≈ 9,100 pairs), below the
-32 GiB (34.36 GB) device; the exact fit is determined by the measured load summary, not this
-arithmetic. The automatic plan still targets its 0.995 coverage point (`5861` pairs); INT8 KV does
-not change that target, it only raises the memory ceiling the explicit budget is checked against.
-The plan's `device_reservation_bytes`, `MemorySummary` and the registry consistency assertion use
-the same INT8 token/resident split as the curve, so the reduced reservation is what the expert-cache
-admission sees.
+The table above is the BF16/FP16 KV profile and remains the default. The INT8-G64 full-device
+payload is `4097 × 454,656 = 1,862,725,632 B (≈ 1.73 GiB)` per rank because the allocation includes
+the trailing QSA tail page. The capacity **reservation** is computed from `main_page_groups`
+(4096 at `kv_capacity=262144`), so the reservation and the allocated 4097-page payload are distinct
+figures; the reservation does not include the tail page's token bytes.
+
+INT8 is not a route to a larger expert cache. The M2 host tier already keeps only about 0.58 GB of
+device KV per rank; an INT8 host tier would reduce that to about 0.29 GB, i.e. only ~0.2-0.3 GB
+more device headroom, while the INT8 full-device payload (1.86 GB) is **larger** than the BF16/FP16
+host-tier device KV and therefore consumes more device memory, not less. That headroom is far
+smaller than the expert-cache gap between the observed cache sizes and 59K zero-miss (the 9030 vs
+8533 pair range is an expert-cache delta of well over 1 GB). The actual maximum loadable
+`--expert-cache-mib` and the 59K hit rate must be measured (Task 3); a 59K zero-miss P1 acceptance
+is not claimed and is expected to be infeasible under 4-bit experts on 32 GB. The automatic plan
+still targets its existing 0.995 coverage point (`5861` pairs); no INT8 claim changes that target.
+
+Expert-cache admission reads the post-construction `cudaMemGetInfo` free bytes, not
+`device_reservation_bytes`. The plan curve, `MemorySummary`, and the registry consistency assertion
+do use the same INT8 token/resident split, so the reported reservation is consistent, but it is not
+what the expert cache is admitted against.
 
 ## 12. Provenance
 
@@ -1034,7 +1044,17 @@ eager decode, from the artifact
 `build/tests/ninfer_flash_next_engine_bench`; that binary calls only the public `Engine` API. The
 quality driver is `tests/targets/qwen3_8_flash_next/test_reference_parity.py` against
 `tools/reference/qwen3_8_flash_next` in its 48-layer mode. All prompts are raw token ids; the
-tokenizer is outside this milestone.
+tokenizer is outside this milestone. The speed table below was measured with the BF16/FP16 KV
+profile; the bench binary and `run_flash_next_bench.py` both default to `int8`, so pass the profile
+explicitly:
+
+```bash
+python3 tools/bench/run_flash_next_bench.py --kv-cache bf16 \
+  --cases 512,3700,15000,59000 --decode-tokens 32 --reps 2
+```
+
+Until M4, MTP/DFlash benchmarks must likewise pass `--kv-cache bf16`: the current INT8-G64
+planner rejects a speculative backend at construction.
 
 **48-layer parity and NLL.** The canonical 8-token prompt
 `{1024, 7, 98140, 33, 4097, 512, 100, 2048}`:

@@ -249,6 +249,28 @@ void run_int8(cudaStream_t stream) {
         any_written = any_written || cache.state(page) != KvPageState::Unwritten;
     }
     check(!any_written, "INT8 reset left a written page state behind");
+
+    // Multi-group geometry: head_dim=256 has four code groups and one KV head at TP2.
+    QsaPageCache wide(256, 1, 4, 2, 0, stream, QsaKvStorage::Int8Group64);
+    const Tensor wide_k = wide.k_pages();
+    const Tensor wide_ks = wide.k_scale_pages();
+    check(wide_k.ne[0] == 256 && wide_k.ne[2] == 1 && wide_k.ne[3] == 2,
+          "INT8 multi-group code plane shape");
+    check(wide_ks.ne[0] == 4 && wide_ks.ne[1] == 64 && wide_ks.ne[2] == 1 && wide_ks.ne[3] == 2,
+          "INT8 multi-group scale plane shape");
+    ensure_write(wide, 0, stream);
+    write_page_int8(wide, 0, 7U, stream);
+    const std::vector<std::uint8_t> wide_saved = read_page_int8(wide, 0, stream);
+    wide.pin(1);
+    ensure_write(wide, 1, stream);
+    write_page_int8(wide, 1, 8U, stream);
+    ensure_write(wide, 2, stream);
+    check(wide.state(0) == KvPageState::Host,
+          "INT8 multi-group spill did not evict the unpinned page");
+    ensure_attention(wide, 0, stream);
+    check(read_page_int8(wide, 0, stream) == wide_saved,
+          "INT8 multi-group restore is byte-identical");
+    wide.unpin(1);
 }
 
 int run(cudaStream_t stream) {

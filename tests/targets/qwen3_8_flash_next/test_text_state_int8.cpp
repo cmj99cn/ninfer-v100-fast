@@ -56,9 +56,10 @@ void expect_throw(const char* message, Fn&& fn) {
     std::cerr << "FAIL: " << message << " did not throw\n";
 }
 
-detail::Variant::ModelView make_model(std::array<float, ops::kPleShards>& divisors) {
+detail::Variant::ModelView make_model(std::array<float, ops::kPleShards>& divisors,
+                                      std::size_t loaded_layers = 4) {
     detail::Variant::ModelView model{};
-    model.loaded_layers     = 4; // one QSA layer (layer 3)
+    model.loaded_layers     = loaded_layers;
     model.ple.rows.context  = nullptr;
     model.ple.rows.fetch    = &fetch_stub;
     model.ple.rows.divisors = divisors.data();
@@ -170,6 +171,51 @@ void check_int8_state(ninfer::DeviceContext& device,
           "INT8 host-tier reset left device pages behind");
 }
 
+void check_tp2_multi_qsa(ninfer::DeviceContext& device) {
+    using ninfer::KvCacheStorage;
+    std::array<float, ops::kPleShards> divisors{};
+    detail::Variant::ModelView model = make_model(divisors, /*loaded_layers=*/8);
+    constexpr std::uint32_t kPageTokens = detail::Variant::kv_page_tokens;
+    const std::uint32_t capacity_tokens = 8 * kPageTokens;
+    const std::uint32_t logical_pages = capacity_tokens / kPageTokens + 1;
+
+    rt::TextState state(device, model, capacity_tokens, /*forward_tokens=*/64, /*tp=*/2,
+                        /*rank=*/0, /*replay_width=*/1, /*device_page_groups=*/0,
+                        /*host_mib=*/0, KvCacheStorage::Int8Group64);
+    check(state.qsa_slot(3) == 0 && state.qsa_slot(7) == 1,
+          "the 8-layer harness should map layers 3 and 7 to two QSA slots");
+    expect_throw<std::invalid_argument>("non-QSA layer has a QSA slot",
+                                       [&] { (void)state.qsa_slot(2); });
+    const ops::QsaCacheView first  = state.cache(0);
+    const ops::QsaCacheView second = state.cache(1);
+    check(first.k_pages.ne[2] == 1 && second.k_pages.ne[2] == 1,
+          "TP2 INT8 cache is not one KV head per rank");
+    check(first.k_scale_pages.ne[0] == detail::TextConfig::head_dim / 64,
+          "TP2 INT8 per-rank scale groups changed");
+
+    const auto offset = [](const ninfer::Tensor& a, const ninfer::Tensor& b) {
+        return reinterpret_cast<std::uintptr_t>(b.data) -
+               reinterpret_cast<std::uintptr_t>(a.data);
+    };
+    const std::uintptr_t code_stride =
+        static_cast<std::uintptr_t>(detail::TextConfig::head_dim) * 64 * 1 * logical_pages;
+    const std::uintptr_t scale_stride =
+        static_cast<std::uintptr_t>(detail::TextConfig::head_dim / 64) * 64 * 1 *
+        logical_pages * 2;
+    const std::uintptr_t index_stride =
+        static_cast<std::uintptr_t>(detail::TextConfig::index_head_dim) * 16 * 1 *
+        logical_pages * 2;
+    check(offset(first.k_pages, second.k_pages) == code_stride,
+          "TP2 INT8 K layer offset is wrong");
+    check(offset(first.v_pages, second.v_pages) == code_stride,
+          "TP2 INT8 V layer offset is wrong");
+    check(offset(first.k_scale_pages, second.k_scale_pages) == scale_stride,
+          "TP2 INT8 K scale layer offset is wrong");
+    check(offset(first.index_k_pages, second.index_k_pages) == index_stride,
+          "TP2 INT8 index layer offset is wrong");
+    state.reset();
+}
+
 void check_capacity_curve(ninfer::DeviceContext& device) {
     using ninfer::EngineOptions;
     using ninfer::KvCacheStorage;
@@ -177,7 +223,7 @@ void check_capacity_curve(ninfer::DeviceContext& device) {
 
     EngineOptions options;
     options.device          = device.device;
-    options.tp              = 1;
+    options.tp              = 2;
     options.max_context     = 8 * variant::Variant::kv_page_tokens;
     options.max_concurrency = 1;
     options.prefill_chunk   = 64;
@@ -187,25 +233,25 @@ void check_capacity_curve(ninfer::DeviceContext& device) {
         device, options, variant::Variant::WeightsProfile::Nvfp4);
     const auto& int8_curve = int8_planner->curve;
     check(int8_curve.main_page_token_bytes == 405504,
-          "INT8 token page-group bytes are not 405504");
+          "TP2 INT8 token page-group bytes are not 405504");
     check(int8_curve.main_page_resident_bytes == 49152,
-          "INT8 index page-group bytes changed from the BF16 49152");
+          "TP2 INT8 index page-group bytes changed from the BF16 49152");
     check(int8_curve.bytes_per_additional_main_page_group == 454656,
-          "INT8 page-group stride is not 454656");
+          "TP2 INT8 page-group stride is not 454656");
     check(int8_curve.minimum_device_reservation_bytes ==
               454656 * int8_curve.minimum_main_page_groups,
-          "INT8 minimum reservation is not a uniform per-group cost");
+          "TP2 INT8 minimum reservation is not a uniform per-group cost");
 
     options.kv_cache = KvCacheStorage::BFloat16;
     const auto bf16_planner = rt::make_sequence_planner_impl(
         device, options, variant::Variant::WeightsProfile::Nvfp4);
     const auto& bf16_curve = bf16_planner->curve;
     check(bf16_curve.main_page_token_bytes == 786432,
-          "BF16 token page-group bytes changed from 786432");
+          "TP2 BF16 token page-group bytes changed from 786432");
     check(bf16_curve.main_page_resident_bytes == 49152,
-          "BF16 index page-group bytes changed from 49152");
+          "TP2 BF16 index page-group bytes changed from 49152");
     check(bf16_curve.bytes_per_additional_main_page_group == 835584,
-          "BF16 page-group stride changed from 835584");
+          "TP2 BF16 page-group stride changed from 835584");
 
     const std::uint32_t groups = int8_curve.minimum_main_page_groups;
     const auto bf16_plan = rt::finalize_sequence_plan_impl(
@@ -218,9 +264,9 @@ void check_capacity_curve(ninfer::DeviceContext& device) {
     check(int8_plan->kv_cache == KvCacheStorage::Int8Group64,
           "finalized INT8 plan did not retain the storage profile");
     check(int8_plan->device_reservation_bytes == int8_curve.reservation_bytes(groups),
-          "finalized INT8 reservation does not match the curve");
+          "finalized TP2 INT8 reservation does not match the curve");
     check(int8_plan->device_reservation_bytes < bf16_plan->device_reservation_bytes,
-          "the BF16 plan should reserve more than the INT8 plan");
+          "the TP2 BF16 plan should reserve more than the INT8 plan");
 
     // Split extent: only the token planes shrink; the index plane is charged for every logical
     // page group (including the trailing QSA page).
@@ -231,7 +277,7 @@ void check_capacity_curve(ninfer::DeviceContext& device) {
     check(split->resident_page_groups == resident, "INT8 split did not retain the resident extent");
     check(split->device_reservation_bytes ==
               int8_curve.resident_reservation_bytes(resident, groups + 1),
-          "INT8 split reservation does not match the curve");
+          "TP2 INT8 split reservation does not match the curve");
     check(split->device_reservation_bytes ==
               static_cast<std::size_t>(resident) * 405504 +
                   static_cast<std::size_t>(groups + 1) * 49152 +
@@ -239,9 +285,35 @@ void check_capacity_curve(ninfer::DeviceContext& device) {
                   static_cast<std::size_t>(resident) * int8_curve.resident_per_token_page_bytes +
                   static_cast<std::size_t>(groups + 1) *
                       int8_curve.resident_per_logical_page_bytes,
-          "INT8 split reservation is not a token/resident split");
+          "TP2 INT8 split reservation is not a token/resident split");
+
+    // TP1 is a real per-rank geometry with two KV heads. The curve must scale with the rank shard
+    // instead of keeping the TP2 bytes.
+    options.tp = 1;
+    options.kv_cache = KvCacheStorage::Int8Group64;
+    const auto int8_tp1 = rt::make_sequence_planner_impl(
+        device, options, variant::Variant::WeightsProfile::Nvfp4);
+    check(int8_tp1->curve.main_page_token_bytes == 811008,
+          "TP1 INT8 token page-group bytes are not 811008");
+    check(int8_tp1->curve.bytes_per_additional_main_page_group == 860160,
+          "TP1 INT8 page-group stride is not 860160");
+    const auto int8_tp1_plan = rt::finalize_sequence_plan_impl(
+        rt::make_sequence_planner_impl(device, options, variant::Variant::WeightsProfile::Nvfp4),
+        groups, 0);
+    check(int8_tp1_plan->device_reservation_bytes ==
+              int8_tp1->curve.reservation_bytes(groups),
+          "finalized TP1 INT8 reservation does not match the TP1 curve");
+    options.kv_cache = KvCacheStorage::BFloat16;
+    const auto bf16_tp1 = rt::make_sequence_planner_impl(
+        device, options, variant::Variant::WeightsProfile::Nvfp4);
+    check(bf16_tp1->curve.main_page_token_bytes == 1572864,
+          "TP1 BF16 token page-group bytes are not 1572864");
+    check(bf16_tp1->curve.bytes_per_additional_main_page_group == 1622016,
+          "TP1 BF16 page-group stride is not 1622016");
 
     // Speculative decoding and prefix caching still copy 2-byte logical planes.
+    options.tp = 2;
+    options.kv_cache = KvCacheStorage::Int8Group64;
     const auto expect_rejected = [&](auto mutate, const char* label) {
         EngineOptions rejected = options;
         mutate(rejected);
@@ -252,6 +324,10 @@ void check_capacity_curve(ninfer::DeviceContext& device) {
     };
     expect_rejected([](EngineOptions& o) { o.speculative.backend = ninfer::SpeculativeBackend::Mtp; },
                     "INT8 planner accepted MTP");
+    expect_rejected([](EngineOptions& o) { o.speculative.backend = ninfer::SpeculativeBackend::DFlash; },
+                    "INT8 planner accepted DFlash");
+    expect_rejected([](EngineOptions& o) { o.speculative.backend = ninfer::SpeculativeBackend::DFlash2; },
+                    "INT8 planner accepted DFlash2");
     expect_rejected([](EngineOptions& o) { o.prefix_cache.enabled = true; },
                     "INT8 planner accepted prefix caching");
     expect_rejected([](EngineOptions& o) { o.prefix_cache.host_cache_mib = 1024; },
@@ -264,6 +340,7 @@ int run(ninfer::DeviceContext& device) {
     std::array<float, ops::kPleShards> divisors{};
     detail::Variant::ModelView model = make_model(divisors);
     check_int8_state(device, model);
+    check_tp2_multi_qsa(device);
     check_capacity_curve(device);
     return failures;
 }

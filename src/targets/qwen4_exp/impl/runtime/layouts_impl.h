@@ -110,15 +110,18 @@ make_sequence_planner_impl(DeviceContext& device, const EngineOptions& options,
             kRecordBatch * 2 +
         3 * forward_tokens * kRecordBatch * 4 + kRecordBatch * 4;
 
+    const std::uint32_t tp = static_cast<std::uint32_t>(options.tp);
     const bool int8_kv = options.kv_cache == KvCacheStorage::Int8Group64;
-    const auto page_token_bytes = int8_kv ? Variant::main_page_token_bytes_int8
-                                          : Variant::main_page_token_bytes;
-    const auto page_resident_bytes = int8_kv ? Variant::main_page_resident_bytes_int8
-                                             : Variant::main_page_resident_bytes;
-    const auto per_group_bytes = int8_kv ? Variant::bytes_per_additional_main_page_group_int8
-                                         : Variant::bytes_per_additional_main_page_group;
-    const auto minimum_group_bytes = int8_kv ? Variant::minimum_device_reservation_bytes_int8
-                                             : Variant::minimum_device_reservation_bytes;
+    const std::size_t page_token_bytes =
+        int8_kv ? Variant::main_page_token_bytes_int8_for_tp(tp)
+                : Variant::main_page_token_bytes_for_tp(tp);
+    const std::size_t page_resident_bytes =
+        int8_kv ? Variant::main_page_resident_bytes_int8_for_tp(tp)
+                : Variant::main_page_resident_bytes_for_tp(tp);
+    const std::size_t per_group_bytes =
+        int8_kv ? Variant::bytes_per_main_page_group_int8_for_tp(tp)
+                : Variant::bytes_per_main_page_group_for_tp(tp);
+    const std::size_t minimum_group_bytes = per_group_bytes;
 
     planner->curve = runtime::SequenceCapacityCurve{
         .main_page_tokens                   = Variant::kv_page_tokens,

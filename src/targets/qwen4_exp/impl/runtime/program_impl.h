@@ -1651,13 +1651,17 @@ MetricsSnapshot ProgramImplCore::metrics() const noexcept {
 
     bool active = false;
     for (const LaneState& lane : lanes_) { active = active || lane.active; }
+    const std::uint32_t tp = static_cast<std::uint32_t>(execution_.tp);
     const bool int8_kv = plan_->kv_cache == KvCacheStorage::Int8Group64;
     const std::size_t page_token_bytes =
-        int8_kv ? Variant::main_page_token_bytes_int8 : Variant::main_page_token_bytes;
+        int8_kv ? Variant::main_page_token_bytes_int8_for_tp(tp)
+                : Variant::main_page_token_bytes_for_tp(tp);
     const std::size_t page_index_bytes =
-        int8_kv ? Variant::main_page_resident_bytes_int8 : Variant::main_page_resident_bytes;
+        int8_kv ? Variant::main_page_resident_bytes_int8_for_tp(tp)
+                : Variant::main_page_resident_bytes_for_tp(tp);
     const std::size_t page_group_bytes =
-        int8_kv ? Variant::bytes_per_main_page_group_int8 : Variant::bytes_per_main_page_group;
+        int8_kv ? Variant::bytes_per_main_page_group_int8_for_tp(tp)
+                : Variant::bytes_per_main_page_group_for_tp(tp);
     const std::uint32_t logical_pages = plan_->main_page_groups + 1;
     if (plan_->resident_page_groups < plan_->main_page_groups) {
         // Host-tier active: report the device token slots plus the always-resident logical index

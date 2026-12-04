@@ -148,7 +148,9 @@ QSA 主 KV 支持两种 profile：默认 `--kv-dtype bf16`（BF16 K / FP16 V）�
 （INT8-G64 codes + 每 64 个 head-dim 通道一个 FP16 scale，index-K 保持 BF16，无 Hadamard）。
 INT8-G64 在 262144 容量下每 rank 约 1.86 GB（4097 pages × 454,656 B），默认仍是 BF16/FP16 路径。
 INT8 KV 目前与 `--spec`（MTP/DFlash）和 prefix cache 互斥，构造期会明确报错；host-tier
-（`--kv-resident-tokens`）可选。
+（`--kv-resident-tokens`）可选。`tools/bench/flash_next_engine_bench` 与
+`tools/bench/run_flash_next_bench.py` 默认 `--kv-cache int8`；BF16/FP16 速度表必须显式传
+`--kv-cache bf16`，M4 前的 MTP 测试也应显式传 `--kv-cache bf16`。
 
 **实测条件**：2×V100-SXM2-32GB、TP2、`sm_70`、CUDA 12.8、greedy、eager 单请求，128-token、
 2 reps、cache 15000 MiB + 专家画像（expert profile）、0 miss、window=3。最终配置为 Q4 proposal/head
@@ -829,7 +831,9 @@ The QSA main KV has two profiles: the default `--kv-dtype bf16` (BF16 K / FP16 V
 index-K plane kept in BF16 and no Hadamard). At 262144 capacity INT8-G64 is about 1.86 GB per rank
 (4097 pages × 454,656 B); the BF16/FP16 path remains the default. INT8 KV is currently rejected at
 construction together with `--spec` (MTP/DFlash) and prefix caching; the optional host tier
-(`--kv-resident-tokens`) remains available.
+(`--kv-resident-tokens`) remains available. `tools/bench/flash_next_engine_bench` and
+`tools/bench/run_flash_next_bench.py` default to `--kv-cache int8`; pass `--kv-cache bf16`
+explicitly for the BF16/FP16 speed table and for MTP benchmarks before M4.
 
 **Conditions**: 2×V100-SXM2-32GB, TP2, `sm_70`, CUDA 12.8, greedy, eager single request, window=3,
 128-token, 2 reps, cache 15000 MiB + expert profile, 0 miss. Final config = Q4 proposal/head default

@@ -259,7 +259,8 @@ codes、FP16 K group-64 scales、FP16 V group-64 scales，index-K 仍是 BF16。
 `TextState` 直接分配这四个 plane；host tier 时 `QsaPageCache` 用同一套 `PagedKVPool` 把四个 plane
 全部纳入一个 page 的 verbatim spill/restore 和 page byte 统计。`kv_resident_tokens == 0`（默认）
 下 INT8 KV 全 device，host tier 不激活，没有每层 sync/page-in；显式 resident split 时 INT8 host
-tier 可正常工作。MTP/DFlash 与 prefix publish/restore 仍假设 2-byte logical page，因此 INT8 与
+tier 的页级 spill/restore 已由单元测试覆盖，端到端 INT8 host-tier decode 留待 Task 3 实测。
+MTP/DFlash 与 prefix publish/restore 仍假设 2-byte logical page，因此 INT8 与
 `--spec`、prefix cache 在构造期互斥，直到 M4。
 
 M2 的 host tier 只对 `SpeculativeBackend::None` 且 prefix cache 关闭的 active request 生效；

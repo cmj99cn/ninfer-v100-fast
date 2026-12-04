@@ -30,6 +30,8 @@ def build_parser():
     parser.add_argument("--reps", type=int, default=2)
     parser.add_argument("--warmup", type=int, default=1)
     parser.add_argument("--prefill-chunk", type=int, default=1024)
+    parser.add_argument("--kv-cache", choices=("bf16", "int8", "iq4nl"), default="int8",
+                        help="KV profile passed to the Engine bench (the binary default is int8)")
     parser.add_argument("--output", default="")
     return parser
 
@@ -59,6 +61,7 @@ def run(args):
         "--reps", str(args.reps),
         "--warmup", str(args.warmup),
         "--prefill-chunk", str(args.prefill_chunk),
+        "--kv-cache", args.kv_cache,
     ]
     environment = dict(os.environ)
     environment["NINFER_FLASH_NEXT_ARTIFACT"] = args.artifact
@@ -77,6 +80,7 @@ def run(args):
         "MTP is outside this milestone, so acceptance is N/A",
         "the token-id corpus cycles the 8-token reference prompt to the requested occupancy",
         "decode throughput counts committed decode tokens divided by decode seconds",
+        f"kv-cache profile: {args.kv_cache} (the Engine bench binary defaults to int8)",
     ]
     return report
 
@@ -85,6 +89,7 @@ def print_summary(report):
     print(f"artifact {report['artifact']}")
     print(f"device {report['device']['name']}  tp {report['engine']['tp']}  "
           f"kv-capacity {report['engine']['kv_capacity']}  "
+          f"kv-cache {report['engine'].get('kv_cache', 'unknown')}  "
           f"prefill-chunk {report['engine']['prefill_chunk']}")
     print(f"{'occupied':>10} {'prompt':>8} {'decode':>7} {'tok/s':>9} {'ttft ms':>9} "
           f"{'hit rate':>9} {'miss bytes':>12}")
