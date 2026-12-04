@@ -376,6 +376,9 @@ void qsa_prepare(const QsaProjectionView& projected, const QsaPrepareParameters&
         qsa_require_dtype(cache.v_scale_pages, DType::FP16, "INT8 value scales must be FP16");
     } else {
         qsa_require(cache.quant_group == 0, "BF16/FP16 K/V storage requires quant_group 0");
+        qsa_require((cache.k_scale_pages.data == nullptr || cache.k_scale_pages.numel() == 0) &&
+                        (cache.v_scale_pages.data == nullptr || cache.v_scale_pages.numel() == 0),
+                    "BF16/FP16 K/V storage must not carry INT8 scale planes");
         qsa_require_dtype(cache.k_pages, DType::BF16, "key cache must be BF16");
         qsa_require_dtype(cache.v_pages, DType::FP16, "value cache must be FP16");
     }

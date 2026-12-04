@@ -198,9 +198,12 @@ struct QsaBlockSelection {
  *   v = value_projection[:,h,t,b]
  *   Bf16Fp16:   cache K = BF16(k), cache V = FP16_RNE(v)
  *   Int8Group64: cache K = INT8G64(k), cache V = INT8G64(v)
- *   where INT8G64(z)[d] uses group g = d/64:
- *     scale[g] = FP16_RNE(absmax_{d in g} |z[d]| / 127)
- *     code[d]  = clamp(RNE(z[d] / FP32(scale[g])), -127, 127), and 0 when scale[g] == 0.
+ *   where INT8G64(z)[d] uses group g = d/64 and is the defined fused quantize profile:
+ *     s   = FP16_RNE(absmax_{d in g} |z[d]| / 127)
+ *     inv = s > 0 ? 1 / FP32(s) : 0
+ *     code[d] = clamp(RNE(z[d] * inv), -127, 127), and 0 when s == 0.
+ *   The reciprocal of the represented FP16 scale is part of the definition, not an incidental
+ *   staging choice.
  *
  *   Index blocks, with F = positions[0,0,b], n = valid_columns[b] and
  *   g in [floor(F/4), floor((F+n)/4)):

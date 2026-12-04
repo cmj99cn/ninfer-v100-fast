@@ -13,9 +13,10 @@
 namespace ninfer::ops::detail {
 
 // QSA INT8 KV codec: one signed 8-bit code per feature and one FP16 scale per contiguous
-// 64-feature group. The codec is the same fused INT8-G64 boundary the text KV cache uses:
-// scale = FP16_RNE(absmax / 127), code = clamp(RNE(x / represented_scale), -127, 127), and a zero
-// scale stores zero codes. There is no Hadamard rotation on this path.
+// 64-feature group. This is the defined fused INT8-G64 profile the text KV cache uses, not a
+// staging detail: with s = FP16_RNE(absmax / 127) and inv = s > 0 ? 1 / float(s) : 0, the stored
+// code is code = clamp(RNE(x * inv), -127, 127), and a zero scale stores zero codes. The reciprocal
+// of the represented FP16 scale is part of the definition. There is no Hadamard rotation.
 inline constexpr std::int32_t kQsaKvQuantGroup = 64;
 
 __device__ __forceinline__ float qsa_int8_scale_value(float absmax) {

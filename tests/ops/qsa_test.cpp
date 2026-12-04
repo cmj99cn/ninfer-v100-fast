@@ -77,8 +77,9 @@ std::int8_t int8_code_input(std::size_t i, std::uint32_t seed) {
     return static_cast<std::int8_t>(std::max(-127, std::min(127, v)));
 }
 
-// Independent replication of the INT8-G64 codec: FP16_RNE(absmax/127), then
-// clamp(RNE(x / represented_scale), -127, 127), and zero codes for a zero scale.
+// Independent implementation of the defined INT8-G64 profile, not a call into the production
+// helpers: s = FP16_RNE(absmax/127), inv = s > 0 ? 1/float(s) : 0, then
+// code = clamp(RNE(x * inv), -127, 127), and zero codes for a zero scale.
 std::vector<std::int8_t> quantize_groups(const std::vector<double>& values,
                                          std::int32_t group,
                                          std::vector<std::uint16_t>& scales) {
@@ -683,11 +684,14 @@ int run_prepare_i8(const PrepareCase& c, cudaStream_t stream, WorkspaceArena& ar
     d_base.copy_from_host(ref_base.data(), static_cast<std::size_t>(c.B) * 4);
 
     DeviceBuffer d_query(query_count * 2);
-    d_query.fill(0);
+    d_query.copy_from_host(std::vector<std::uint16_t>(query_count, kSentinelBf16).data(),
+                           query_count * 2);
     DeviceBuffer d_index_query(index_query_count * 2);
-    d_index_query.fill(0);
+    d_index_query.copy_from_host(
+        std::vector<std::uint16_t>(index_query_count, kSentinelBf16).data(), index_query_count * 2);
     DeviceBuffer d_index(index_count * 2);
-    d_index.fill(0);
+    d_index.copy_from_host(std::vector<std::uint16_t>(index_count, kSentinelBf16).data(),
+                           index_count * 2);
 
     QsaProjectionView projected{
         tensor(d_proj_query.p, c.activation, {kHeadDim, kQHeads, c.T, c.B}),
@@ -747,14 +751,24 @@ int run_prepare_i8(const PrepareCase& c, cudaStream_t stream, WorkspaceArena& ar
                              from_device<std::uint16_t>(d_k_scale.p, kv_count), ref_k_scale);
     failures += verify_exact((c.label + " V scales").c_str(),
                              from_device<std::uint16_t>(d_v_scale.p, kv_count), ref_v_scale);
-    // The BF16 query/index/record/index-key outputs are independent of the main KV profile; the
-    // existing BF16/FP16 prepare cases already pin them.
-    (void)ref_query;
-    (void)ref_index_query;
-    (void)ref_index;
-    (void)ref_records;
-    (void)ref_rope;
-    (void)ref_base;
+    // The query/index/record/index-key outputs are independent of the main KV profile; still pin
+    // them so an INT8-only regression in the shared prepare path cannot hide.
+    failures += verify_pointwise(c.label + " query",
+                                 read_activation(d_query.p, query_count, c.activation), ref_query,
+                                 kCriterion);
+    failures += verify_pointwise(c.label + " index_query",
+                                 read_activation(d_index_query.p, index_query_count, c.activation),
+                                 ref_index_query, kCriterion);
+    failures += verify_pointwise(c.label + " index cache",
+                                 from_device_bf16(d_index.p, index_count), ref_index, kCriterion);
+    failures += verify_exact((c.label + " record keys").c_str(),
+                             from_device<std::uint16_t>(d_records.p, record_count), ref_records);
+    failures += verify_exact(
+        (c.label + " record rope").c_str(),
+        from_device<std::int32_t>(d_rope.p, 3 * c.record_width * c.B), ref_rope);
+    failures += verify_exact((c.label + " record base").c_str(),
+                             from_device<std::int32_t>(d_base.p, static_cast<std::size_t>(c.B)),
+                             ref_base);
     return failures;
 }
 
@@ -1309,10 +1323,13 @@ int run_prepare_cases(cudaStream_t stream, WorkspaceArena& arena) {
     failures += run_prepare(p2, stream, arena);
     failures += run_prepare(fp16_prepare(p2), stream, arena);
 
-    // INT8-G64 append. The K projections are exact integers, the key norm gain is zero and every
-    // rotary coordinate is zero, so norm+RoPE is the exact per-head scale x/sqrt(mean(x^2)+eps):
-    // every group's code is the integer itself and the test pins codes/scales exactly, including a
-    // zero-scale group and every 64-feature group boundary.
+    // INT8-G64 append. The K projections are BF16-exact integers, the key norm gain is zero and
+    // every rotary coordinate is zero, so the represented FP32 K value is x * inv_rms with the
+    // common per-head inv_rms = 1/sqrt(mean(x^2)+eps). The oracle recomputes that represented FP64
+    // value and applies the codec; because the group absmax and the scale share inv_rms, the
+    // quantizer codes round back to the projection integers. This pins codes/scales exactly over
+    // every 64-feature group boundary and a zero-scale group; it relies on the oracle, not on a
+    // literal "no normalization" assumption.
     {
         PrepareCase p3;
         p3.label = "qsa_prepare int8-g64";
@@ -1357,10 +1374,12 @@ int run_prepare_cases(cudaStream_t stream, WorkspaceArena& arena) {
                 }
             }
         }
-        p3.proj_query = bf16_inputs(static_cast<std::size_t>(kHeadDim) * kQHeads, 34U, -2.0F, 2.0F);
+        p3.proj_query =
+            bf16_inputs(static_cast<std::size_t>(kHeadDim) * kQHeads * 2, 34U, -2.0F, 2.0F);
         p3.proj_index_query =
-            bf16_inputs(static_cast<std::size_t>(kIndexDim) * kIndexHeads, 35U, -2.0F, 2.0F);
-        p3.proj_index_key = bf16_inputs(static_cast<std::size_t>(kIndexDim), 36U, -2.0F, 2.0F);
+            bf16_inputs(static_cast<std::size_t>(kIndexDim) * kIndexHeads * 2, 35U, -2.0F, 2.0F);
+        p3.proj_index_key =
+            bf16_inputs(static_cast<std::size_t>(kIndexDim) * 2, 36U, -2.0F, 2.0F);
         p3.norm_query = bf16_inputs(kHeadDim, 37U, 0.5F, 2.0F);
         p3.norm_key.assign(kHeadDim, double_bf16(0.0));
         p3.norm_index_query = bf16_inputs(kIndexDim, 38U, 0.5F, 2.0F);
@@ -1402,6 +1421,71 @@ int run_prepare_cases(cudaStream_t stream, WorkspaceArena& arena) {
         p4.tail_rope = {0, 0, 0};
         failures += run_prepare_i8(p4, stream, arena);
         failures += run_prepare_i8(fp16_prepare(p4), stream, arena);
+    }
+
+    // INT8-G64 codec boundary. Every V group holds absmax = 127 (so FP16 scale is exactly 1.0 and
+    // inv is exactly 1.0) plus half-integer values, which pins RNE ties-to-even (0.5 -> 0,
+    // 2.5 -> 2, -0.5 -> 0, -2.5 -> -2) against any truncation/away-from-zero variant. The oracle
+    // computes the same codec independently from the represented projection values.
+    {
+        PrepareCase p5;
+        p5.label = "qsa_prepare int8-g64 tie boundary";
+        p5.T = 1;
+        p5.B = 1;
+        p5.axes = 1;
+        p5.logical_pages = 1;
+        p5.record_width = 1;
+        p5.physical_pages = 1;
+        p5.index_pages = 4;
+        p5.valid = {1};
+        p5.table_rows = {0};
+        p5.positions = {0};
+        p5.page_table = {0};
+        const std::int32_t group_max[4] = {127, 5, 1, 0};
+        p5.proj_key.assign(static_cast<std::size_t>(kHeadDim) * kKvHeads, 0);
+        for (std::int32_t h = 0; h < kKvHeads; ++h) {
+            for (std::int32_t d = 0; d < kHeadDim; ++d) {
+                const std::int32_t g = d / 64;
+                const std::int32_t m_max = group_max[g];
+                const std::int32_t local = d % 64;
+                int m = 0;
+                if (m_max != 0) {
+                    m = ((local * 13 + 7 * g) % (2 * m_max + 1)) - m_max;
+                    if (local == 0) m = m_max;
+                    if (local == 1) m = -m_max;
+                }
+                p5.proj_key[static_cast<std::size_t>(d + kHeadDim * h)] =
+                    double_bf16(static_cast<double>(m));
+            }
+        }
+        p5.proj_value.assign(static_cast<std::size_t>(kHeadDim) * kKvHeads, 0);
+        for (std::int32_t h = 0; h < kKvHeads; ++h) {
+            for (std::int32_t d = 0; d < kHeadDim; ++d) {
+                double value = 0.0;
+                if (d == 0) {
+                    value = 127.0;
+                } else if (d == 1) {
+                    value = 126.5;
+                } else if (d == 2) {
+                    value = -126.5;
+                } else {
+                    value = static_cast<double>((d * 13) % 97) - 48.0 + 0.5;
+                }
+                p5.proj_value[static_cast<std::size_t>(d + kHeadDim * h)] = double_bf16(value);
+            }
+        }
+        p5.proj_query = bf16_inputs(static_cast<std::size_t>(kHeadDim) * kQHeads, 53U, -2.0F, 2.0F);
+        p5.proj_index_query =
+            bf16_inputs(static_cast<std::size_t>(kIndexDim) * kIndexHeads, 54U, -2.0F, 2.0F);
+        p5.proj_index_key = bf16_inputs(static_cast<std::size_t>(kIndexDim), 55U, -2.0F, 2.0F);
+        p5.norm_query = bf16_inputs(kHeadDim, 56U, 0.5F, 2.0F);
+        p5.norm_key.assign(kHeadDim, double_bf16(0.0));
+        p5.norm_index_query = bf16_inputs(kIndexDim, 57U, 0.5F, 2.0F);
+        p5.norm_index_key = bf16_inputs(kIndexDim, 58U, 0.5F, 2.0F);
+        p5.tail_keys.assign(static_cast<std::size_t>(kIndexDim) * kCompress, 0);
+        p5.tail_rope = {0, 0, 0};
+        failures += run_prepare_i8(p5, stream, arena);
+        failures += run_prepare_i8(fp16_prepare(p5), stream, arena);
     }
 
     return failures;
@@ -1756,6 +1840,32 @@ int run_gqa_cases(cudaStream_t stream, WorkspaceArena& arena) {
     make_int8_case(i8b, 97U, kHeadDim * kKvHeads);
     failures += run_sparse_gqa_i8(i8b, stream, arena);
     failures += run_sparse_gqa_i8(fp16_gqa(i8b), stream, arena);
+
+    // Page > 0 with a nonzero physical page and a zero scale on a token the selection actually
+    // reads. Token 130 lives in logical page 2, mapped to physical page 3; the zeroed scale index
+    // is group 0 of (row 2, kv head 0, physical 3), so both the nonzero-physical scale indexing and
+    // the zero-scale decode path are exercised.
+    GqaCase i8c;
+    i8c.label = "qsa_sparse_gqa int8 page3 zero-scale";
+    i8c.T = 1;
+    i8c.B = 1;
+    i8c.axes = 1;
+    i8c.logical_pages = 8;
+    i8c.physical_pages = 4;
+    i8c.index_pages = 2;
+    i8c.valid = {1};
+    i8c.table_rows = {0};
+    i8c.positions = {130};
+    i8c.page_table = {3, 1, 3, 0, 2, 1, 0, 2};
+    prepare_int8_coords(i8c, 99U);
+    i8c.selection.assign(kCapacity, kSentinelI32);
+    i8c.counts.assign(1, 32);
+    for (std::int32_t g = 0; g < 32; ++g) {
+        i8c.selection[static_cast<std::size_t>(g)] = g;
+    }
+    make_int8_case(i8c, 101U, 1544);
+    failures += run_sparse_gqa_i8(i8c, stream, arena);
+    failures += run_sparse_gqa_i8(fp16_gqa(i8c), stream, arena);
 
     return failures;
 }
