@@ -334,6 +334,15 @@ void check_capacity_curve(ninfer::DeviceContext& device) {
                     "INT8 planner accepted a prefix host tier");
     expect_rejected([](EngineOptions& o) { o.create_shared_host_tier = true; },
                     "INT8 planner accepted a shared host tier");
+
+    // TP4 cannot split TextConfig::kv_heads == 2 across four ranks. Both storage profiles must
+    // reject it in the planner entry, before a meaningless capacity curve is built.
+    expect_rejected([](EngineOptions& o) { o.tp = 4; },
+                    "INT8 planner accepted TP4 with two KV heads");
+    expect_rejected([](EngineOptions& o) {
+        o.tp = 4;
+        o.kv_cache = KvCacheStorage::BFloat16;
+    }, "BF16 planner accepted TP4 with two KV heads");
 }
 
 int run(ninfer::DeviceContext& device) {

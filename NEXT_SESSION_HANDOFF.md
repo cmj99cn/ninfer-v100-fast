@@ -179,23 +179,29 @@ export NINFER_FLASH_NEXT_DRAFT_MIN_P=0.8
   ninfer_moe_nvfp4_test
 ```
 
-bench — base 无 spec（70.73–70.82 tok/s 参照，早期单点 70.54；起点为 30.33 tok/s）：
+**重要：`ninfer_flash_next_engine_bench` 的 `--kv-cache` 默认是 `int8`。下面两条命令必须显式传
+`--kv-cache bf16`：README 的 base 70.73–70.82 是 BF16 记录，而 INT8-G64 KV 在构造期拒绝
+`--spec mtp`（“INT8-G64 KV does not support speculative decoding yet”）。**
+
+bench — base 无 spec（70.73–70.82 tok/s 参照，早期单点 70.54；起点为 30.33 tok/s；BF16）：
 
 ```bash
 ./build/tests/ninfer_flash_next_engine_bench --bench \
   --artifact "$NINFER_FLASH_NEXT_ARTIFACT" \
   --cases 512 --decode-tokens 128 --warmup 64 --reps 2 \
+  --kv-cache bf16 \
   --prefill-chunk 1024 --expert-cache-mib 15000 \
   --expert-cache-profile "$FLASH_NEXT_PROFILE"
 ```
 
 bench — 最终 MTP 配置（Q4 默认 + draft=3 + 完整变量 `NINFER_FLASH_NEXT_DRAFT_MIN_P=0.8`，
-111–113 tok/s，0.858–0.862）：
+111–113 tok/s，0.858–0.862；BF16）：
 
 ```bash
 ./build/tests/ninfer_flash_next_engine_bench --bench \
   --artifact "$NINFER_FLASH_NEXT_ARTIFACT" \
   --cases 512 --decode-tokens 128 --warmup 64 --reps 2 \
+  --kv-cache bf16 \
   --prefill-chunk 1024 --expert-cache-mib 15000 \
   --expert-cache-profile "$FLASH_NEXT_PROFILE" \
   --spec mtp --draft-tokens 3

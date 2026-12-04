@@ -28,6 +28,12 @@ make_sequence_planner_impl(DeviceContext& device, const EngineOptions& options,
     if (options.tp < 1 || options.tp > static_cast<int>(kMaximumDevices)) {
         throw std::invalid_argument("qwen4_exp family requires tensor-parallel width in [1, 4]");
     }
+    // The text state splits KV heads across ranks, so a width that does not divide the KV head
+    // count can never be realized. Reject it here, before a meaningless capacity curve is planned.
+    if (Variant::TextConfig::kv_heads % options.tp != 0) {
+        throw std::invalid_argument(
+            "qwen4_exp family tensor-parallel width must divide the KV head count");
+    }
     if (options.max_concurrency != 1) {
         throw std::invalid_argument(
             "qwen4_exp family serves one active request; EngineOptions.max_concurrency must be 1");

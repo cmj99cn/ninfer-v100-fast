@@ -1498,10 +1498,11 @@ int run_prepare_cases(cudaStream_t stream, WorkspaceArena& arena) {
         failures += run_prepare_i8(fp16_prepare(p4), stream, arena);
     }
 
-    // INT8-G64 codec boundary. Every V group holds absmax = 127 (so FP16 scale is exactly 1.0 and
+    // INT8-G64 codec boundary. V group 0 holds absmax = 127 (so its FP16 scale is exactly 1.0 and
     // inv is exactly 1.0) plus half-integer values, which pins RNE ties-to-even (0.5 -> 0,
-    // 2.5 -> 2, -0.5 -> 0, -2.5 -> -2) against any truncation/away-from-zero variant. The oracle
-    // computes the same codec independently from the represented projection values.
+    // 2.5 -> 2, -0.5 -> 0, -2.5 -> -2) against any truncation/away-from-zero variant; the other
+    // groups use their own non-unit scales. The oracle computes the same codec independently from
+    // the represented projection values.
     {
         PrepareCase p5;
         p5.label = "qsa_prepare int8-g64 tie boundary";
@@ -1597,6 +1598,43 @@ int run_prepare_cases(cudaStream_t stream, WorkspaceArena& arena) {
         p6.tail_rope = {0, 0, 0};
         failures += run_prepare_i8(p6, stream, arena);
         failures += run_prepare_i8(fp16_prepare(p6), stream, arena);
+    }
+
+    // INT8-G64 append at positions >= 64 whose logical page maps to a nonzero physical page. The
+    // page table is {0, 2}, so both tokens land on logical page 1 / physical page 2; physical pages
+    // 0 and 1 stay sentinel. A regression that ignores the page table (identity or base-0 mapping)
+    // writes the wrong plane and cannot match the exact code/scale oracle.
+    {
+        PrepareCase p7;
+        p7.label = "qsa_prepare int8-g64 nonzero physical page";
+        p7.T = 2;
+        p7.B = 1;
+        p7.axes = 1;
+        p7.logical_pages = 2;
+        p7.record_width = 2;
+        p7.physical_pages = 3;
+        p7.index_pages = 3;
+        p7.valid = {2};
+        p7.table_rows = {0};
+        p7.positions = {64, 65};
+        p7.page_table = {0, 2};
+        p7.proj_key = bf16_inputs(static_cast<std::size_t>(kHeadDim) * kKvHeads * 2, 70U, -2.0F, 2.0F);
+        p7.proj_value =
+            bf16_inputs(static_cast<std::size_t>(kHeadDim) * kKvHeads * 2, 71U, -2.0F, 2.0F);
+        p7.proj_query =
+            bf16_inputs(static_cast<std::size_t>(kHeadDim) * kQHeads * 2, 72U, -2.0F, 2.0F);
+        p7.proj_index_query =
+            bf16_inputs(static_cast<std::size_t>(kIndexDim) * kIndexHeads * 2, 73U, -2.0F, 2.0F);
+        p7.proj_index_key =
+            bf16_inputs(static_cast<std::size_t>(kIndexDim) * 2, 74U, -2.0F, 2.0F);
+        p7.norm_query = bf16_inputs(kHeadDim, 75U, 0.5F, 2.0F);
+        p7.norm_key = bf16_inputs(kHeadDim, 76U, 0.5F, 2.0F);
+        p7.norm_index_query = bf16_inputs(kIndexDim, 77U, 0.5F, 2.0F);
+        p7.norm_index_key = bf16_inputs(kIndexDim, 78U, 0.5F, 2.0F);
+        p7.tail_keys.assign(static_cast<std::size_t>(kIndexDim) * kCompress, 0);
+        p7.tail_rope = {0, 0, 0};
+        failures += run_prepare_i8(p7, stream, arena);
+        failures += run_prepare_i8(fp16_prepare(p7), stream, arena);
     }
 
     return failures;

@@ -531,16 +531,18 @@ k                   = R( N_256(projected.key[:,h,t,b], key_norm), rho )
 v                   = projected.value[:,h,t,b]
 ```
 
-Cache encodings: a BF16 main cache stores BF16(k) and FP16_RNE(v). For a quantized main cache,
-`k` enters the fixed FP32 H256/16 Hadamard and the storage encoder directly from norm and RoPE,
-with no intermediate BF16 rounding; INT8-G64 and FP8 transform K only, while NVFP4-G16 and
-K8V4 transform both K and V. The attention consumer owns the matching Q transform and any
-value-basis inversion.
+Cache encodings (upstream/other encodings): a BF16 main cache stores BF16(k) and FP16_RNE(v). For
+upstream's quantized caches, `k` enters the fixed FP32 H256/16 Hadamard and the storage encoder
+directly from norm and RoPE, with no intermediate BF16 rounding; there INT8-G64 and FP8 transform
+K only, while NVFP4-G16 and K8V4 transform both K and V. The attention consumer owns the matching
+Q transform and any value-basis inversion. This Hadamard description is generic upstream context;
+it is **not** this package's INT8-G64 recipe.
 
-Implemented route: this package supports both the BF16-K / FP16-V cache and the INT8-G64 cache.
-INT8-G64 quantizes the FP32 norm+RoPE key and the FP32 value projection directly (no BF16 staging)
-with `s = FP16_RNE(absmax/127)`, `inv = 1/FP32(s)` and `code = clamp(RNE(x*inv))`, zero scale
-mapping to zero code. It uses **no Hadamard** rotation: `include/ninfer/ops/qsa.h` defines the
+Implemented route (this package, no Hadamard): this package supports both the BF16-K / FP16-V cache
+and the INT8-G64 cache. INT8-G64 quantizes the FP32 norm+RoPE key (K, direct) and the FP32 value
+projection (V, direct) without BF16 staging, with `s = FP16_RNE(absmax/127)`, `inv = 1/FP32(s)` and
+`code = clamp(RNE(x*inv))`, zero scale mapping to zero code. It uses **no Hadamard** rotation:
+`include/ninfer/ops/qsa.h` defines the
 codec and `qsa_sparse_gqa` decodes `float(code) * float(scale[d/64])`. The BF16/FP16 path is the
 default (`EngineOptions.kv_cache == BFloat16`, i.e. `--kv-dtype bf16`); selecting
 `--kv-dtype int8` switches the QSA main cache to INT8-G64 while the index-K plane stays BF16. The
@@ -958,12 +960,13 @@ frees only about 0.2 GB of device memory, and the INT8 full-device payload (1.86
 BF16/FP16 host-tier device KV and consumes more device memory, not less. That headroom is far
 smaller than the expert-cache gap needed for 59K zero-miss.
 
-The measured maximum loadable cache and 59K hit rate are in §13.3: INT8 host tier tops out at
-`--expert-cache-mib 23700` (8,988 pairs) and 23,800 is rejected against 26,026,704,896 B available
-with the 1 GiB reserve; INT8 full-device tops out at 22,000 MiB (8,343 pairs) and is not the
-acceptance path. The 59K routing union is 8,747 pairs on rank 0 and 9,046 on rank 1, so absolute
-zero-miss needs at least 9,046 pairs; the 8,988-pair maximum is 58 pairs short at rank 1 and a 59K
-zero-miss P1 acceptance is infeasible under 4-bit experts on 32 GB, not a profile bug. The measured
+The measured expert-cache probes and 59K hit rate are in §13.3: INT8 host tier admits
+`--expert-cache-mib 23700` (8,988 pairs) and rejects 23,800 against 26,026,704,896 B available with
+the 1 GiB reserve; INT8 full-device admits 22,000 MiB (8,343 pairs) and is not the acceptance path.
+These are probe points, not a mathematical ceiling. The 59K routing union is 8,747 pairs on rank 0
+and 9,046 on rank 1, so absolute zero-miss needs at least 9,046 pairs; the highest admitted probe
+(8,988 pairs) is 58 pairs short at rank 1 (true shortfall at least ~24 pairs) and a 59K zero-miss
+P1 acceptance is infeasible under 4-bit experts on 32 GB, not a profile bug. The measured
 59K INT8 run with the maximum cache and the merged 59K profile reaches hit `0.99964` (105 misses).
 The automatic plan still targets its existing 0.995 coverage point (`5861` pairs); no INT8 claim
 changes that target.
@@ -1308,21 +1311,23 @@ full-device INT8 probe uses `--kv-resident-tokens 0 --expert-cache-mib 22000`. T
 `tests/targets/qwen3_8_flash_next/test_reference_parity.py` therefore passes `--kv-cache bf16` to
 its Engine probe so its BF16 reference semantics are unchanged.
 
-**Maximum loadable expert cache.** INT8 host tier with `--kv-resident-tokens 36864`:
+**Expert-cache probes.** INT8 host tier with `--kv-resident-tokens 36864`:
 
 | Request | Result | Pairs | Note |
 |---|---:|---:|---|
-| 23,700 MiB | admitted | 8,988 | maximum measured |
+| 23,700 MiB | admitted | 8,988 | highest admitted probe |
 | 23,800 MiB | rejected | — | 24,956,108,800 B requested vs 26,026,704,896 B available, 1 GiB reserve |
 
-The full-device INT8 path is not the acceptance path: its maximum is 22,000 MiB (8,343 pairs)
-because it keeps all 4097 page groups on device, about 1.4 GB more device KV than the host tier.
+These are discrete probe points, not a mathematical ceiling. The full-device INT8 path is not the
+acceptance path: its highest admitted probe is 22,000 MiB (8,343 pairs) because it keeps all 4097
+page groups on device, about 1.4 GB more device KV than the host tier.
 
 **59K routing and hit.** The merged 59K profile's routing union is 8,747 pairs on rank 0 and 9,046
-on rank 1. Absolute zero-miss therefore needs at least 9,046 pairs; the 8,988-pair maximum is 58
-pairs short on rank 1. This is an expert-cache capacity limit, not a profile bug. With cache 23,700
-and the merged profile, the 59K case (58968 prompt tokens, 32 requested, 31 committed decode
-tokens) measures:
+on rank 1. Absolute zero-miss therefore needs at least 9,046 pairs; the highest admitted cache
+probe (8,988 pairs) is 58 pairs short on rank 1, and the true shortfall is at least ~24 pairs even
+before the remaining probe headroom. This is an expert-cache capacity limit, not a profile bug.
+With cache 23,700 and the merged profile, the 59K case (58968 prompt tokens, 32 requested, 31
+committed decode tokens) measures:
 
 | Profile | Cache | Hit rate | Misses | Decode tok/s | TTFT (s) | Device pages | Host pages | `kv_payload_bytes` | `kv_host_bytes` |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -1333,7 +1338,11 @@ The BF16 row is `profiles/bench/kv-host-tier-m2-5b/bench-host-59000-22500.json`.
 capture predates the bench's dynamic `kv_cache` field: its `engine.kv_cache` reads the old fixed
 `"int8"` and `expert_cache_mib` reads `0`. Its BF16 identity is established by the measured
 `kv_payload_bytes ≈ 655M`, `kv_host_bytes ≈ 3.22G` (about twice the INT8 value) and the 8,533-pair
-cache, not by that stale field.
+cache, not by that stale field. The INT8 evidence
+`profiles/bench/p1-int8-kv/int8-59k-max.json` has the same hardcoded `engine.expert_cache_mib = 0`;
+its real cache is `startup_memory.expert_cache_bytes = 24,850,228,560` (8,988 pairs). The BF16 and
+INT8 rows are cross-build captures at different cache sizes (22,500 vs 23,700 MiB), so the decode
+comparison is indicative only, not a strict A/B.
 
 INT8 decode is about 8.5% slower than BF16 at 59K (INT8 QSA dequant plus host-tier synchronization),
 while the host pinned KV bytes roughly halve and the INT8 contract is met. The INT8 host tier
@@ -1347,7 +1356,9 @@ argmax is a boundary event on a flat distribution, so the probe is retained as a
 Probe mean NLL is INT8 `0.578` versus BF16 `0.919`; this is not a corpus-level quality result and
 must not be read as an INT8 quality improvement.
 
-**Limits.** INT8 decode is ~8.5% slower at 59K; 59K zero-miss is short by 58 pairs at the maximum
-cache; the 262,144-token allocation is verified but no full-length prefill is measured; and INT8
+**Limits.** INT8 decode is ~8.5% slower at 59K; 59K zero-miss is 58 pairs short at the highest
+admitted cache probe (true shortfall at least ~24 pairs; the cache figure is a probe, not a
+mathematical maximum); the 262,144-token allocation is verified but no full-length prefill is
+measured; and INT8
 still rejects `--spec` (MTP/DFlash) and prefix caching at construction. Raising the 59K decode rate
 is the P2/P3 route (QSA and prefill kernel port), not a P1 result.
