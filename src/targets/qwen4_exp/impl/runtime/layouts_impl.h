@@ -32,6 +32,25 @@ make_sequence_planner_impl(DeviceContext& device, const EngineOptions& options,
         throw std::invalid_argument(
             "qwen4_exp family serves one active request; EngineOptions.max_concurrency must be 1");
     }
+    if (options.kv_cache != KvCacheStorage::BFloat16 &&
+        options.kv_cache != KvCacheStorage::Int8Group64) {
+        throw std::invalid_argument(
+            "qwen4_exp supports only BFloat16 or Int8Group64 KV cache storage");
+    }
+    if (options.kv_cache == KvCacheStorage::Int8Group64) {
+        // The MTP/DFlash state transaction and the prefix publish/restore copies still move the
+        // token K/V planes as 2-byte logical pages. Until M4 every such path is rejected instead of
+        // silently reinterpreting an INT8 code plane or dropping its scale plane.
+        if (options.speculative.backend != SpeculativeBackend::None) {
+            throw std::invalid_argument(
+                "qwen4_exp INT8-G64 KV does not support speculative decoding yet");
+        }
+        if (options.prefix_cache.enabled || options.prefix_cache.host_cache_mib != 0 ||
+            options.shared_host_tier != nullptr || options.create_shared_host_tier) {
+            throw std::invalid_argument(
+                "qwen4_exp INT8-G64 KV does not support prefix caching yet");
+        }
+    }
     // A host-tier budget without a resident split has nothing to size and would be silently
     // ignored; reject it explicitly.
     if (options.kv_host_mib != 0 && options.kv_resident_tokens == 0) {
@@ -40,6 +59,7 @@ make_sequence_planner_impl(DeviceContext& device, const EngineOptions& options,
     auto planner = std::make_unique<qwen4_exp::detail::SequencePlannerImpl<Variant>>();
     planner->inputs = SequencePlanningInputs{
         .weights_profile = weights_profile,
+        .kv_cache        = options.kv_cache,
         .capacity        = options.max_context,
         .max_concurrency = options.max_concurrency,
         .prefill_chunk   = static_cast<std::uint32_t>(
@@ -90,17 +110,27 @@ make_sequence_planner_impl(DeviceContext& device, const EngineOptions& options,
             kRecordBatch * 2 +
         3 * forward_tokens * kRecordBatch * 4 + kRecordBatch * 4;
 
+    const bool int8_kv = options.kv_cache == KvCacheStorage::Int8Group64;
+    const auto page_token_bytes = int8_kv ? Variant::main_page_token_bytes_int8
+                                          : Variant::main_page_token_bytes;
+    const auto page_resident_bytes = int8_kv ? Variant::main_page_resident_bytes_int8
+                                             : Variant::main_page_resident_bytes;
+    const auto per_group_bytes = int8_kv ? Variant::bytes_per_additional_main_page_group_int8
+                                         : Variant::bytes_per_additional_main_page_group;
+    const auto minimum_group_bytes = int8_kv ? Variant::minimum_device_reservation_bytes_int8
+                                             : Variant::minimum_device_reservation_bytes;
+
     planner->curve = runtime::SequenceCapacityCurve{
         .main_page_tokens                   = Variant::kv_page_tokens,
         .minimum_main_page_groups           = minimum_groups,
         .maximum_main_page_groups           = maximum_groups,
         .minimum_resident_main_page_groups  = resident_floor,
-        .main_page_token_bytes              = Variant::main_page_token_bytes,
-        .main_page_resident_bytes           = Variant::main_page_resident_bytes,
-        .minimum_device_reservation_bytes   = Variant::minimum_device_reservation_bytes +
+        .main_page_token_bytes              = page_token_bytes,
+        .main_page_resident_bytes           = page_resident_bytes,
+        .minimum_device_reservation_bytes   = minimum_group_bytes +
                                               static_cast<std::size_t>(minimum_groups - 1) *
-                                                  Variant::bytes_per_additional_main_page_group,
-        .bytes_per_additional_main_page_group = Variant::bytes_per_additional_main_page_group,
+                                                  per_group_bytes,
+        .bytes_per_additional_main_page_group = per_group_bytes,
         .resident_fixed_bytes               = resident_fixed_bytes,
         .resident_per_token_page_bytes      =
             static_cast<std::size_t>(Variant::qsa_layers) * sizeof(std::int32_t),
@@ -133,6 +163,7 @@ finalize_sequence_plan_impl(std::unique_ptr<qwen4_exp::detail::SequencePlannerIm
 
     auto plan = std::make_unique<SequencePlanImpl>();
     plan->weights_profile = planner->inputs.weights_profile;
+    plan->kv_cache        = planner->inputs.kv_cache;
     plan->capacity        = curve.resolved_tokens(main_page_groups);
     plan->kv_capacity     = curve.resolved_tokens(main_page_groups);
     plan->main_page_groups = main_page_groups;

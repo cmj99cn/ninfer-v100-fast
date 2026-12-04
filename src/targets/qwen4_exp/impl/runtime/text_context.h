@@ -52,6 +52,10 @@ struct QsaLayerStateView {
 // host tier makes them distinct, so those paths assert the device-only identity mapping explicitly
 // (they are unreachable while the host tier is active per the M2 scope).
 inline void require_device_identity_qsa_cache(const ops::QsaCacheView& cache) {
+    if (cache.storage != ops::QsaKvStorage::Bf16Fp16) {
+        throw std::logic_error(
+            "QSA direct KV copy does not support the INT8-G64 storage profile yet");
+    }
     if (cache.k_pages.ne[3] != cache.token_page_table.ne[0]) {
         throw std::logic_error(
             "QSA direct KV copy requires the device-only identity page mapping");
@@ -130,7 +134,8 @@ public:
     // slab (per rank across the QSA layers; `0` sizes it for every logical page).
     TextState(DeviceContext& device, const ModelView& model, std::uint32_t kv_capacity_tokens,
               std::uint32_t forward_tokens, int tp, int rank, std::uint32_t replay_width,
-              std::uint32_t device_page_groups = 0, std::uint32_t host_mib = 0);
+              std::uint32_t device_page_groups = 0, std::uint32_t host_mib = 0,
+              KvCacheStorage kv_cache = KvCacheStorage::BFloat16);
     ~TextState();
 
     void reset();
@@ -191,6 +196,7 @@ public:
     [[nodiscard]] std::uint64_t qsa_lifetime_restore_count() const noexcept;
 
     [[nodiscard]] std::int32_t kv_heads() const noexcept { return kv_heads_; }
+    [[nodiscard]] KvCacheStorage kv_cache() const noexcept { return kv_cache_; }
     [[nodiscard]] std::int32_t gdn_key_heads() const noexcept { return gdn_key_heads_; }
     [[nodiscard]] std::int32_t gdn_value_heads() const noexcept { return gdn_value_heads_; }
     [[nodiscard]] std::int32_t conv_channels() const noexcept { return conv_channels_; }
@@ -253,6 +259,7 @@ private:
     std::size_t logical_pages_   = 0;
     std::uint32_t device_pages_  = 0;
     bool host_tier_active_       = false;
+    KvCacheStorage kv_cache_     = KvCacheStorage::BFloat16;
     std::int32_t kv_heads_       = 0;
     std::int32_t gdn_key_heads_  = 0;
     std::int32_t gdn_value_heads_ = 0;
@@ -262,6 +269,7 @@ private:
     std::int32_t qsa_layers_ = 1;
     std::vector<std::int32_t> qsa_slot_of_;
     std::size_t qsa_page_bytes_ = 0;
+    std::size_t qsa_scale_page_bytes_ = 0;
     std::size_t qsa_index_page_bytes_ = 0;
     std::size_t qsa_tail_bytes_ = 0;
     std::size_t qsa_tail_rope_bytes_ = 0;
@@ -290,6 +298,8 @@ private:
     TextVerificationRecords verification_;
     DeviceBuffer k_pages_;
     DeviceBuffer v_pages_;
+    DeviceBuffer k_scale_pages_;
+    DeviceBuffer v_scale_pages_;
     DeviceBuffer index_k_pages_;
     DeviceBuffer page_table_;
     DeviceBuffer tail_raw_keys_;

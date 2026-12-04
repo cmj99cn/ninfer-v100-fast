@@ -537,9 +537,14 @@ with no intermediate BF16 rounding; INT8-G64 and FP8 transform K only, while NVF
 K8V4 transform both K and V. The attention consumer owns the matching Q transform and any
 value-basis inversion.
 
-Supported route gap: the implemented QSA route in this package is the BF16-K / FP16-V cache.
-INT8 group-64 is described above as a cache encoding but is not implemented here, so no test
-exercises it; the M2 acceptance run uses BF16-K / FP16-V.
+Implemented route: this package supports both the BF16-K / FP16-V cache and the INT8-G64 cache.
+INT8-G64 quantizes the FP32 norm+RoPE key and the FP32 value projection directly (no BF16 staging)
+with `s = FP16_RNE(absmax/127)`, `inv = 1/FP32(s)` and `code = clamp(RNE(x*inv))`, zero scale
+mapping to zero code. It uses **no Hadamard** rotation: `include/ninfer/ops/qsa.h` defines the
+codec and `qsa_sparse_gqa` decodes `float(code) * float(scale[d/64])`. The BF16/FP16 path is the
+default (`EngineOptions.kv_cache == BFloat16`, i.e. `--kv-dtype bf16`); selecting
+`--kv-dtype int8` switches the QSA main cache to INT8-G64 while the index-K plane stays BF16. The
+indexer and tail math are unchanged.
 
 Index blocks: with `F = positions[0,b]` and `n = valid_columns[b]`, each newly completed block
 `g` in `[floor(F/4), floor((F+n)/4))` writes
@@ -855,27 +860,39 @@ therefore decoded eleven of its twelve QSA layers from another layer's history.
 
 ### 11.1 KV layout
 
-The QSA cache planes are BF16 keys with FP16 values; there is no quantized main cache in this
-package. The indexer keeps its BF16 compressed keys. Every one of the 12 QSA layers owns its own
-K/V planes, canonical tail and record scratch: a layer's decode must read that layer's history,
-not the last QSA layer's. `TextState` allocates `pages_ = capacity / 64 + 1` page slots per QSA
-layer; the final page is the canonical tail that holds the in-progress block, so an exact
-multiple of 64 tokens still needs one more slot than `capacity / 64`. The per-rank TP2 page of one
-QSA layer is:
+The QSA cache has two selectable main-cache profiles. `BFloat16` (the default) stores BF16 keys
+with FP16 values; `Int8Group64` (`--kv-dtype int8`) stores I8 K/V codes plus one FP16 scale per
+contiguous 64-feature group. The indexer always keeps its BF16 compressed keys. Every one of the
+12 QSA layers owns its own K/V planes, canonical tail and record scratch: a layer's decode must
+read that layer's history, not the last QSA layer's. `TextState` allocates
+`pages_ = capacity / 64 + 1` page slots per QSA layer; the final page is the canonical tail that
+holds the in-progress block, so an exact multiple of 64 tokens still needs one more slot than
+`capacity / 64`. The per-rank TP2 page of one QSA layer is:
 
-| Plane, per rank, per QSA layer and page | Extent | Bytes |
-|---|---|---|
-| K keys (BF16) | `256 × 64 × (kv_heads/tp = 1) × 2` | 32,768 |
-| V values (FP16) | same | 32,768 |
-| Index K keys (BF16) | `128 × 16 × (index_kv_heads = 1) × 2` | 4,096 |
-| Per rank, layer and page | | **69,632** |
+| Plane, per rank, per QSA layer and page | Extent | BF16/FP16 bytes | INT8-G64 bytes |
+|---|---|---:|---:|
+| K keys | `256 × 64 × (kv_heads/tp = 1)` | 32,768 (BF16) | 16,384 (I8) |
+| V values | same | 32,768 (FP16) | 16,384 (I8) |
+| K group-64 scales | `(256/64) × 64 × 1` | 0 | 512 (FP16) |
+| V group-64 scales | same | 0 | 512 (FP16) |
+| Index K keys (BF16) | `128 × 16 × (index_kv_heads = 1) × 2` | 4,096 | 4,096 |
+| Per rank, layer and page | | **69,632** | **37,888** |
 
-The Variant's `bytes_per_main_page_group` is the per-rank TP2 page across all 12 QSA layers,
-`12 × 69,632 = 835,584` B. At the native 262144-token capacity this is 4097 pages,
-285,282,304 B (≈ 272.1 MiB) per QSA layer and 3,423,691,940 B per rank for the K/V planes, tails
-and record scratch together. `MemorySummary::kv_capacity_page_groups` reports the allocated 4097
-pages per layer, not the `capacity / 64 = 4096` token groups; the Engine preserves the target's own
-figure instead of replacing it with the capacity-curve group count.
+The Variant's `bytes_per_main_page_group` / `bytes_per_main_page_group_int8` are the per-rank TP2
+page across all 12 QSA layers: `12 × 69,632 = 835,584` B for BF16/FP16 and
+`12 × 37,888 = 454,656` B for INT8-G64 (token share `405,504` B, always-resident index share
+`49,152` B). At the native 262144-token capacity, INT8-G64 is 4097 pages × 454,656 B
+= 1,862,725,632 B (≈ 1.73 GiB, ≈ 1.86 GB) per rank; the BF16/FP16 profile is 3,423,691,940 B per
+rank for the K/V planes, tails and record scratch together. `MemorySummary::kv_capacity_page_groups`
+reports the allocated 4097 pages per layer, not the `capacity / 64 = 4096` token groups; the Engine
+preserves the target's own figure instead of replacing it with the capacity-curve group count, and
+`MemorySummary::kv_cache` reports `Int8Group64` when that profile is selected.
+
+With `EngineOptions.kv_resident_tokens == 0` (the default) the INT8 cache is full-device and the
+per-layer host tier is inactive. A resident split still works for INT8 because each
+`QsaPageCache` carries all four planes (K/V codes plus K/V scales) and its spill/restore copies
+them verbatim; MTP/DFlash and prefix caching remain rejected with INT8 KV until M4, since those
+paths still copy 2-byte logical pages.
 
 ### 11.2 GDN state
 
@@ -921,6 +938,18 @@ host RSS. The automatic profile leaves about 1.9 GiB of the 32 GiB device below 
 reservation; the automatic expert cache still fits its 16.2 GB target, so its pair capacity is
 unchanged, but the 12-layer KV residency is now part of the startup account against which an
 explicit `--expert-cache-mib` budget is checked.
+
+The table above is the BF16/FP16 KV profile and remains the default. With `--kv-dtype int8` the
+full-device KV reservation falls to `4097 × 454,656 ≈ 1,862,725,632 B (≈ 1.73 GiB)` per rank
+instead of the BF16/FP16 sequence payload, freeing roughly 1.5 GiB per rank. From that geometry the
+startup account is approximately weights 4.98 GB + experts 25.17 GB + KV 1.86 GB + workspace
+1.3 GB ≈ 33.3 GB per rank for an explicit `--expert-cache-mib 24000` (≈ 9,100 pairs), below the
+32 GiB (34.36 GB) device; the exact fit is determined by the measured load summary, not this
+arithmetic. The automatic plan still targets its 0.995 coverage point (`5861` pairs); INT8 KV does
+not change that target, it only raises the memory ceiling the explicit budget is checked against.
+The plan's `device_reservation_bytes`, `MemorySummary` and the registry consistency assertion use
+the same INT8 token/resident split as the curve, so the reduced reservation is what the expert-cache
+admission sees.
 
 ## 12. Provenance
 

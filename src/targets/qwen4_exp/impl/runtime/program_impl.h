@@ -180,7 +180,7 @@ ProgramImplCore::ProgramImplCore(const std::array<const ModelView*, kMaximumDevi
             *execution_.dev[slot], *models_[slot],
             std::max<std::uint32_t>(plan_->kv_capacity, plan_->capacity),
             std::max<std::uint32_t>(plan_->prefill_chunk, 1), execution_.tp, rank, replay_width,
-            plan_->resident_page_groups, plan_->host_mib);
+            plan_->resident_page_groups, plan_->host_mib, plan_->kv_cache);
         activation_arenas_[slot] =
             std::make_unique<WorkspaceArena>(std::max<std::size_t>(plan_->activation_capacity_bytes, 1));
         work_arenas_[slot] =
@@ -1574,7 +1574,9 @@ MemorySummary ProgramImplCore::memory_summary() const noexcept {
     out.effective_max_context = Variant::maximum_context;
     out.rope_mode             = RopeMode::Native;
     out.yarn_mscale           = 1.0;
-    out.kv_cache              = KvCacheStorage::MixedBf16Fp16;
+    out.kv_cache              = plan_->kv_cache == KvCacheStorage::Int8Group64
+                                    ? KvCacheStorage::Int8Group64
+                                    : KvCacheStorage::MixedBf16Fp16;
     out.kv_capacity           = plan_->kv_capacity;
     out.kv_capacity_page_groups = plan_->main_page_groups + 1;
     out.kv_capacity_max_page_groups = plan_->main_page_groups + 1;
@@ -1649,6 +1651,13 @@ MetricsSnapshot ProgramImplCore::metrics() const noexcept {
 
     bool active = false;
     for (const LaneState& lane : lanes_) { active = active || lane.active; }
+    const bool int8_kv = plan_->kv_cache == KvCacheStorage::Int8Group64;
+    const std::size_t page_token_bytes =
+        int8_kv ? Variant::main_page_token_bytes_int8 : Variant::main_page_token_bytes;
+    const std::size_t page_index_bytes =
+        int8_kv ? Variant::main_page_resident_bytes_int8 : Variant::main_page_resident_bytes;
+    const std::size_t page_group_bytes =
+        int8_kv ? Variant::bytes_per_main_page_group_int8 : Variant::bytes_per_main_page_group;
     const std::uint32_t logical_pages = plan_->main_page_groups + 1;
     if (plan_->resident_page_groups < plan_->main_page_groups) {
         // Host-tier active: report the device token slots plus the always-resident logical index
@@ -1658,8 +1667,8 @@ MetricsSnapshot ProgramImplCore::metrics() const noexcept {
         const std::uint32_t index_pages = logical_pages;
         const std::uint32_t pages       = token_pages + index_pages;
         const std::uint64_t bytes =
-            static_cast<std::uint64_t>(token_pages) * Variant::main_page_token_bytes +
-            static_cast<std::uint64_t>(index_pages) * Variant::main_page_resident_bytes;
+            static_cast<std::uint64_t>(token_pages) * page_token_bytes +
+            static_cast<std::uint64_t>(index_pages) * page_index_bytes;
         out.main_kv.capacity_pages = pages;
         out.main_kv.mapped_pages   = active ? pages : 0;
         out.main_kv.free_pages     = pages - out.main_kv.mapped_pages;
@@ -1669,7 +1678,7 @@ MetricsSnapshot ProgramImplCore::metrics() const noexcept {
     out.main_kv.capacity_pages = logical_pages;
     out.main_kv.mapped_pages   = active ? logical_pages : 0;
     out.main_kv.free_pages     = logical_pages - out.main_kv.mapped_pages;
-    out.main_kv.page_bytes     = Variant::bytes_per_main_page_group;
+    out.main_kv.page_bytes     = page_group_bytes;
     return out;
 }
 

@@ -253,6 +253,15 @@ selection union 的 device budget 分成连续 row group，每组在 `qsa_sparse
 union；每轮结束时只保留 partial tail page 处于 pinned 状态，下一次 append 不会触发它 spill。
 index-K 与 index block table 始终 device-resident、logical extent 不变。
 
+flash-next 的 `EngineOptions.kv_cache` 选择 QSA main-cache profile。`BFloat16`（默认）保持上面的
+2-plane 布局；`Int8Group64`（`--kv-dtype int8`）的 token K/V 变成 4 个 plane：I8 K codes、I8 V
+codes、FP16 K group-64 scales、FP16 V group-64 scales，index-K 仍是 BF16。full-device 时
+`TextState` 直接分配这四个 plane；host tier 时 `QsaPageCache` 用同一套 `PagedKVPool` 把四个 plane
+全部纳入一个 page 的 verbatim spill/restore 和 page byte 统计。`kv_resident_tokens == 0`（默认）
+下 INT8 KV 全 device，host tier 不激活，没有每层 sync/page-in；显式 resident split 时 INT8 host
+tier 可正常工作。MTP/DFlash 与 prefix publish/restore 仍假设 2-byte logical page，因此 INT8 与
+`--spec`、prefix cache 在构造期互斥，直到 M4。
+
 M2 的 host tier 只对 `SpeculativeBackend::None` 且 prefix cache 关闭的 active request 生效；
 MTP/DFlash 的 provisional KV、prefix publish/restore 与跨 request 的 retained block 仍走 device-only
 路径。planner 在 resolved extent 上检查该 scope，若 resident split 折叠回 logical plan 则整条路径

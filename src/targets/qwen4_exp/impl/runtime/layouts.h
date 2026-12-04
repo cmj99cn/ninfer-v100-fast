@@ -11,6 +11,7 @@ namespace ninfer::targets::qwen4_exp::detail::NINFER_QWEN4EXP_RUNTIME_NS {
 
 struct SequencePlanningInputs {
     WeightsProfile weights_profile;
+    KvCacheStorage kv_cache      = KvCacheStorage::BFloat16;
     std::uint32_t capacity        = 0;
     std::uint32_t max_concurrency = 1;
     std::uint32_t prefill_chunk   = 0;
@@ -29,6 +30,7 @@ namespace ninfer::targets::qwen4_exp::detail {
 template <>
 struct SequencePlanImpl<NINFER_QWEN4EXP_VARIANT> {
     typename NINFER_QWEN4EXP_VARIANT::WeightsProfile weights_profile;
+    KvCacheStorage kv_cache                = KvCacheStorage::BFloat16;
     std::uint32_t capacity                 = 0;
     std::uint32_t kv_capacity              = 0;
     std::uint32_t main_page_groups         = 0;

@@ -144,6 +144,12 @@ Flash-Next 即 **Qwen3.8-Flash-Next**（Qwen4Exp 系列，亦写作 `qwen3.8-fla
 262144 上下文。artifact 为
 `/home/cmj/models/Qwen3.8-Flash-Next-NInfer/qwen3_8_flash_next.ninfer`（v3 容器，108 GB，分 4 个 part）。
 
+QSA 主 KV 支持两种 profile：默认 `--kv-dtype bf16`（BF16 K / FP16 V），以及 `--kv-dtype int8`
+（INT8-G64 codes + 每 64 个 head-dim 通道一个 FP16 scale，index-K 保持 BF16，无 Hadamard）。
+INT8-G64 在 262144 容量下每 rank 约 1.86 GB（4097 pages × 454,656 B），默认仍是 BF16/FP16 路径。
+INT8 KV 目前与 `--spec`（MTP/DFlash）和 prefix cache 互斥，构造期会明确报错；host-tier
+（`--kv-resident-tokens`）可选。
+
 **实测条件**：2×V100-SXM2-32GB、TP2、`sm_70`、CUDA 12.8、greedy、eager 单请求，128-token、
 2 reps、cache 15000 MiB + 专家画像（expert profile）、0 miss、window=3。最终配置为 Q4 proposal/head
 默认 + draft=3 + `NINFER_FLASH_NEXT_DRAFT_MIN_P=0.8` + 专家画像 0 miss（变量名必须完整；漏掉 `NEXT`
@@ -817,6 +823,13 @@ release data above. Flash-Next is **Qwen3.8-Flash-Next** (Qwen4Exp series, also 
 `qwen3.8-flash-next`): 48 layers (36 GDN + 12 QSA), 512 routed experts, NVFP4 weights + FP8 draft
 bank, TP2, INT8 KV, 262144 context. Artifact:
 `/home/cmj/models/Qwen3.8-Flash-Next-NInfer/qwen3_8_flash_next.ninfer` (v3 container, 108 GB in 4 parts).
+
+The QSA main KV has two profiles: the default `--kv-dtype bf16` (BF16 K / FP16 V) and
+`--kv-dtype int8` (INT8-G64 codes plus one FP16 scale per contiguous 64 head-dim features, with the
+index-K plane kept in BF16 and no Hadamard). At 262144 capacity INT8-G64 is about 1.86 GB per rank
+(4097 pages × 454,656 B); the BF16/FP16 path remains the default. INT8 KV is currently rejected at
+construction together with `--spec` (MTP/DFlash) and prefix caching; the optional host tier
+(`--kv-resident-tokens`) remains available.
 
 **Conditions**: 2×V100-SXM2-32GB, TP2, `sm_70`, CUDA 12.8, greedy, eager single request, window=3,
 128-token, 2 reps, cache 15000 MiB + expert profile, 0 miss. Final config = Q4 proposal/head default

@@ -194,7 +194,8 @@ inline TextState::TextState(DeviceContext& device, const ModelView& model,
 inline TextState::TextState(DeviceContext& device, const ModelView& model,
                             std::uint32_t kv_capacity_tokens, std::uint32_t forward_tokens,
                             int tp, int rank, std::uint32_t replay_width,
-                            std::uint32_t device_page_groups, std::uint32_t host_mib)
+                            std::uint32_t device_page_groups, std::uint32_t host_mib,
+                            KvCacheStorage kv_cache)
     : device_scope_(device.device), ple_source_(model.ple.rows), device_(device.device),
       rank_(rank), stream_(device.stream),
       layers_(model.loaded_layers), forward_tokens_(forward_tokens == 0 ? 1 : forward_tokens),
@@ -205,6 +206,7 @@ inline TextState::TextState(DeviceContext& device, const ModelView& model,
           kv_page_extent(kv_capacity_tokens, Variant::kv_page_tokens, device_page_groups)
               .device_pages),
       host_tier_active_(device_pages_ < logical_pages_),
+      kv_cache_(kv_cache),
       kv_heads_(TextConfig::kv_heads / tp),
       gdn_key_heads_(TextConfig::gdn_key_heads / tp),
       gdn_value_heads_(TextConfig::gdn_value_heads / tp),
@@ -213,7 +215,12 @@ inline TextState::TextState(DeviceContext& device, const ModelView& model,
       gdn_layers_(layers_), gdn_index_(layers_),
       qsa_layers_(std::max<std::int32_t>(1, count_qsa_layers(layers_))),
       qsa_slot_of_(layers_, -1),
-      qsa_page_bytes_(static_cast<std::size_t>(kHeadDim) * 64 * kv_heads_ * logical_pages_ * 2),
+      qsa_page_bytes_(static_cast<std::size_t>(kHeadDim) * 64 * kv_heads_ * logical_pages_ *
+                      (kv_cache == KvCacheStorage::Int8Group64 ? 1 : 2)),
+      qsa_scale_page_bytes_(
+          kv_cache == KvCacheStorage::Int8Group64
+              ? static_cast<std::size_t>(kHeadDim / 64) * 64 * kv_heads_ * logical_pages_ * 2
+              : 0),
       qsa_index_page_bytes_(static_cast<std::size_t>(TextConfig::index_head_dim) * 16 *
                             TextConfig::index_kv_heads * logical_pages_ * 2),
       qsa_tail_bytes_(static_cast<std::size_t>(TextConfig::index_head_dim) * 4 * kBatch * 2),
@@ -230,6 +237,12 @@ inline TextState::TextState(DeviceContext& device, const ModelView& model,
                                  : qsa_page_bytes_ * static_cast<std::size_t>(qsa_layers_)),
       v_pages_(host_tier_active_ ? 0
                                  : qsa_page_bytes_ * static_cast<std::size_t>(qsa_layers_)),
+      k_scale_pages_(host_tier_active_ ? 0
+                                       : qsa_scale_page_bytes_ *
+                                             static_cast<std::size_t>(qsa_layers_)),
+      v_scale_pages_(host_tier_active_ ? 0
+                                       : qsa_scale_page_bytes_ *
+                                             static_cast<std::size_t>(qsa_layers_)),
       index_k_pages_(qsa_index_page_bytes_ * static_cast<std::size_t>(qsa_layers_)),
       page_table_(logical_pages_ * 4),
       tail_raw_keys_(qsa_tail_bytes_ * static_cast<std::size_t>(qsa_layers_)),
@@ -251,6 +264,13 @@ inline TextState::TextState(DeviceContext& device, const ModelView& model,
         static_cast<std::size_t>(ops::kPleHeads) * forward_tokens_ * kBatch * 128);
     if (tp < 1 || rank < 0 || rank >= tp) {
         throw std::invalid_argument("the text state rank is outside the tensor-parallel group");
+    }
+    if (kv_cache != KvCacheStorage::BFloat16 && kv_cache != KvCacheStorage::Int8Group64) {
+        throw std::invalid_argument(
+            "the text state supports only BFloat16 or Int8Group64 KV cache storage");
+    }
+    if (kv_cache == KvCacheStorage::Int8Group64 && kHeadDim % 64 != 0) {
+        throw std::invalid_argument("the INT8-G64 QSA cache requires head_dim divisible by 64");
     }
     if (TextConfig::kv_heads % tp != 0 || TextConfig::gdn_key_heads % tp != 0 ||
         TextConfig::gdn_value_heads % tp != 0) {
@@ -359,7 +379,9 @@ inline TextState::TextState(DeviceContext& device, const ModelView& model,
         for (std::int32_t slot = 0; slot < qsa_layers_; ++slot) {
             qsa_page_caches_.push_back(std::make_unique<QsaPageCache>(
                 kHeadDim, kv_heads_, static_cast<std::uint32_t>(logical_pages_), device_pages_,
-                per_layer_host_mib, stream_));
+                per_layer_host_mib, stream_,
+                kv_cache_ == KvCacheStorage::Int8Group64 ? ops::QsaKvStorage::Int8Group64
+                                                         : ops::QsaKvStorage::Bf16Fp16));
         }
         qsa_selection_host_ = std::make_unique<PinnedHostBuffer>(
             static_cast<std::size_t>(TextConfig::index_block_budget) * forward_tokens_ *
@@ -399,6 +421,8 @@ inline void TextState::reset() {
     verification_.columns.fill_async(0, stream_);
     k_pages_.fill_async(0, stream_);
     v_pages_.fill_async(0, stream_);
+    k_scale_pages_.fill_async(0, stream_);
+    v_scale_pages_.fill_async(0, stream_);
     index_k_pages_.fill_async(0, stream_);
     tail_raw_keys_.fill_async(0, stream_);
     tail_first_rope_.fill_async(0, stream_);
@@ -629,7 +653,8 @@ inline std::optional<std::size_t> TextState::gdn_state_index(std::size_t layer) 
 inline std::size_t TextState::gdn_state_entries() const noexcept { return gdn_layers_.size(); }
 
 inline std::uint64_t TextState::kv_payload_bytes() const noexcept {
-    std::uint64_t token_kv_bytes = static_cast<std::uint64_t>(k_pages_.bytes) + v_pages_.bytes;
+    std::uint64_t token_kv_bytes = static_cast<std::uint64_t>(k_pages_.bytes) + v_pages_.bytes +
+                                   k_scale_pages_.bytes + v_scale_pages_.bytes;
     if (host_tier_active_) {
         // The per-layer page caches own the device K/V slots and the logical->slot token table.
         token_kv_bytes = 0;
@@ -672,6 +697,27 @@ inline ops::QsaCacheView TextState::cache(std::int32_t slot) const {
     Tensor index_page_table = Tensor(page_table_.p, DType::I32, {pages, kBatch});
     if (!host_tier_active_) {
         const std::size_t base = static_cast<std::size_t>(slot) * qsa_page_bytes_;
+        if (kv_cache_ == KvCacheStorage::Int8Group64) {
+            const std::size_t scale_base =
+                static_cast<std::size_t>(slot) * qsa_scale_page_bytes_;
+            return ops::QsaCacheView{
+                .k_pages          = Tensor(static_cast<std::byte*>(k_pages_.p) + base, DType::I8,
+                                           {kHeadDim, 64, kv_heads_, pages}),
+                .v_pages          = Tensor(static_cast<std::byte*>(v_pages_.p) + base, DType::I8,
+                                           {kHeadDim, 64, kv_heads_, pages}),
+                .index_k_pages    = index_k_pages,
+                .token_page_table = index_page_table,
+                .page_table       = index_page_table,
+                .k_scale_pages    = Tensor(static_cast<std::byte*>(k_scale_pages_.p) + scale_base,
+                                           DType::FP16,
+                                           {kHeadDim / 64, 64, kv_heads_, pages}),
+                .v_scale_pages    = Tensor(static_cast<std::byte*>(v_scale_pages_.p) + scale_base,
+                                           DType::FP16,
+                                           {kHeadDim / 64, 64, kv_heads_, pages}),
+                .storage          = ops::QsaKvStorage::Int8Group64,
+                .quant_group      = 64,
+            };
+        }
         return ops::QsaCacheView{
             .k_pages          = Tensor(static_cast<std::byte*>(k_pages_.p) + base, DType::BF16,
                                        {kHeadDim, 64, kv_heads_, pages}),
@@ -689,6 +735,10 @@ inline ops::QsaCacheView TextState::cache(std::int32_t slot) const {
         .index_k_pages    = index_k_pages,
         .token_page_table = page_cache.token_page_table(),
         .page_table       = index_page_table,
+        .k_scale_pages    = page_cache.k_scale_pages(),
+        .v_scale_pages    = page_cache.v_scale_pages(),
+        .storage          = page_cache.storage(),
+        .quant_group      = page_cache.quant_group(),
     };
 }
 

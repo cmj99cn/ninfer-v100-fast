@@ -20,6 +20,7 @@ namespace {
 
 using ninfer::DType;
 using ninfer::Tensor;
+using ninfer::ops::QsaKvStorage;
 using ninfer::targets::qwen4_exp::detail::KvPageState;
 using ninfer::targets::qwen4_exp::detail::QsaPageCache;
 
@@ -153,6 +154,101 @@ void check_unique_mapping(QsaPageCache& cache, const char* label, cudaStream_t s
             check(slot == -1, label);
         }
     }
+}
+
+void write_page_int8(QsaPageCache& cache, std::uint32_t page, std::uint32_t seed,
+                      cudaStream_t stream) {
+    const auto slot = static_cast<std::uint32_t>(cache.slot_of(page));
+    write_plane_page(cache.k_pages(), slot, seed * 4U + 1U, stream);
+    write_plane_page(cache.v_pages(), slot, seed * 4U + 2U, stream);
+    write_plane_page(cache.k_scale_pages(), slot, seed * 4U + 3U, stream);
+    write_plane_page(cache.v_scale_pages(), slot, seed * 4U + 4U, stream);
+}
+
+std::vector<std::uint8_t> read_page_int8(QsaPageCache& cache, std::uint32_t page,
+                                         cudaStream_t stream) {
+    const auto slot = static_cast<std::uint32_t>(cache.slot_of(page));
+    std::vector<std::uint8_t> out = read_plane_page(cache.k_pages(), slot, stream);
+    const Tensor v = cache.v_pages();
+    const Tensor ks = cache.k_scale_pages();
+    const Tensor vs = cache.v_scale_pages();
+    for (const Tensor* plane : {&v, &ks, &vs}) {
+        const std::vector<std::uint8_t> part = read_plane_page(*plane, slot, stream);
+        out.insert(out.end(), part.begin(), part.end());
+    }
+    return out;
+}
+
+// INT8-G64: four planes (K/V I8 codes, K/V FP16 group-64 scales), verbatim spill/restore of every
+// plane, and device/host byte accounting that reflects the code+scale payload.
+void run_int8(cudaStream_t stream) {
+    constexpr std::int32_t kHeadDim = 64;
+    constexpr std::int32_t kHeads   = 2;
+    QsaPageCache cache(kHeadDim, kHeads, 8, 3, 0, stream, QsaKvStorage::Int8Group64);
+    check(cache.storage() == QsaKvStorage::Int8Group64, "INT8 page cache storage profile");
+    check(cache.quant_group() == 64, "INT8 page cache quant group");
+
+    const Tensor k = cache.k_pages();
+    const Tensor v = cache.v_pages();
+    const Tensor ks = cache.k_scale_pages();
+    const Tensor vs = cache.v_scale_pages();
+    check(k.dtype == DType::I8 && v.dtype == DType::I8, "INT8 code planes are I8");
+    check(ks.dtype == DType::FP16 && vs.dtype == DType::FP16, "INT8 scale planes are FP16");
+    check(k.ne[0] == kHeadDim && k.ne[1] == 64 && k.ne[2] == kHeads,
+          "INT8 K code plane shape");
+    check(ks.ne[0] == kHeadDim / 64 && ks.ne[1] == 64 && ks.ne[2] == kHeads,
+          "INT8 scale plane groups the head dim by 64");
+    check(k.ne[3] == 3 && ks.ne[3] == 3, "INT8 planes are sized to the device extent");
+
+    const std::uint64_t nominal_token_page =
+        static_cast<std::uint64_t>(2) *
+        (static_cast<std::uint64_t>(kHeadDim) * 64 * kHeads +
+         static_cast<std::uint64_t>(kHeadDim / 64) * 64 * kHeads * 2);
+    check(cache.device_bytes() > nominal_token_page * cache.device_pages(),
+          "INT8 device bytes omit the code+scale planes");
+    check(cache.host_bytes() > 0, "INT8 host slab is empty");
+
+    for (std::uint32_t page : {0U, 1U, 2U}) {
+        ensure_write(cache, page, stream);
+        write_page_int8(cache, page, page + 1U, stream);
+    }
+    const std::vector<std::uint8_t> saved0 = read_page_int8(cache, 0, stream);
+    const std::vector<std::uint8_t> saved1 = read_page_int8(cache, 1, stream);
+    const std::vector<std::uint8_t> saved2 = read_page_int8(cache, 2, stream);
+    check(saved0.size() == nominal_token_page, "INT8 saved page covers every plane");
+
+    cache.pin(0);
+    cache.pin(1);
+    ensure_write(cache, 3, stream);
+    write_page_int8(cache, 3, 4U, stream);
+    const std::vector<std::uint8_t> saved3 = read_page_int8(cache, 3, stream);
+    check(cache.state(2) == KvPageState::Host, "INT8 unpinned LRU page spilled to host");
+    check(cache.state(0) == KvPageState::Device && cache.state(1) == KvPageState::Device,
+          "INT8 pinned pages survived eviction");
+
+    cache.pin(3);
+    cache.unpin(0);
+    ensure_attention(cache, 2, stream);
+    check(read_page_int8(cache, 2, stream) == saved2, "INT8 cross-slot restore is byte-identical");
+    check(read_page_int8(cache, 1, stream) == saved1, "INT8 pinned page 1 is untouched");
+    check(read_page_int8(cache, 3, stream) == saved3, "INT8 pinned page 3 is untouched");
+
+    cache.unpin(1);
+    cache.unpin(3);
+    cache.spill_unpinned(stream);
+    check(cache.device_page_count() == 0 && cache.host_page_count() == 4,
+          "INT8 spill_unpinned drains every plane");
+    ensure_attention(cache, 0, stream);
+    check(read_page_int8(cache, 0, stream) == saved0, "INT8 full-cycle restore is byte-identical");
+    cache.validate_invariants();
+    check_unique_mapping(cache, "INT8 mapping after spill/restore", stream);
+
+    cache.reset(stream);
+    bool any_written = false;
+    for (std::uint32_t page = 0; page < 8; ++page) {
+        any_written = any_written || cache.state(page) != KvPageState::Unwritten;
+    }
+    check(!any_written, "INT8 reset left a written page state behind");
 }
 
 int run(cudaStream_t stream) {
@@ -368,7 +464,9 @@ int main() {
 
     int result = 0;
     try {
-        result = run(stream);
+        (void)run(stream);
+        run_int8(stream);
+        result = failures;
     } catch (const std::exception& error) {
         std::cerr << "unexpected exception: " << error.what() << '\n';
         result = 1;

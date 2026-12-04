@@ -194,7 +194,7 @@ rejected by `ninfer`.
 | `--http-threads N` (serve only) | HTTP worker count; `0` derives `groups * max_concurrency + global_pending_requests + 1` in the pool path | `0` |
 | `--affinity-slack-tokens N` (serve only) | soft-affinity bonus for an idle home instance during pool routing | `2048` |
 | `--fairness-aging-ms N` (serve only) | queue-head aging threshold before it bypasses deeper prefixes | `1000` |
-| `--kv-dtype bf16\|int8\|iq4nl` | KV-cache storage; `iq4nl` selects IQ4_NL group-32 and is accepted only by the Volta sm_70 build | `bf16` |
+| `--kv-dtype bf16\|int8\|iq4nl` | KV-cache storage; `int8` selects INT8-G64 (QSA main K/V for `qwen3.8-flash-next`, BF16 index-K unchanged); `iq4nl` selects IQ4_NL group-32 and is accepted only by the Volta sm_70 build's 27B target, not by `qwen3.8-flash-next` | `bf16` |
 | `--spec none\|mtp\|dflash\|dflash2` | speculative backend; `none` keeps speculation off | off |
 | `--draft-model PATH` | standalone DFlash2 companion artifact; required by `--spec dflash2` | unset |
 | `--draft-tokens N` | MTP `1..5` (V100X2 qualifies at most `3`); DFlash `1..7` on 27B, `1..15` on 35B-A3B; DFlash2 `1..7` | unset |
@@ -328,7 +328,11 @@ KV-cache type.
 Use `--kv-dtype int8` for large context allocations; the `iq4nl` storage type stores KV codes at
 four bits with a group-32 scale, about half the per-token KV payload of `int8`, but is accepted
 only by the Volta sm_70 build -- its decode and append kernels exist on that path only, and other
-registered targets reject it at startup. At `--max-context 1048576` on the RTX 5090 pair, `int8`
+registered targets reject it at startup. For `qwen3.8-flash-next`, `int8` selects the INT8-G64 QSA
+main-cache profile (I8 K/V codes plus FP16 group-64 scales; the index-K plane stays BF16) and
+`bf16` keeps the default BF16-K / FP16-V path. That target rejects `iq4nl`, and rejects `int8`
+together with `--spec` (MTP/DFlash/DFlash2) or prefix caching because those state transactions
+still assume 2-byte logical KV pages. At `--max-context 1048576` on the RTX 5090 pair, `int8`
 is therefore mandatory, because a BF16 pool at that window does not fit both cards. The
 1,048,576-token configuration is
 `--tp 2 --devices A,B --rope yarn --yarn-factor 4.0 --yarn-origin 262144 --kv-dtype int8

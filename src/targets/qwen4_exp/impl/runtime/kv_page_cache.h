@@ -39,8 +39,9 @@ enum class KvPageState : std::uint8_t { Unwritten, Device, Host };
 class QsaPageCache {
 public:
     QsaPageCache(std::int32_t head_dim, std::int32_t kv_heads, std::uint32_t logical_pages,
-                 std::uint32_t device_pages, std::uint32_t host_mib, cudaStream_t stream)
-        : plan_(make_pool_plan(head_dim, kv_heads, logical_pages, device_pages)),
+                 std::uint32_t device_pages, std::uint32_t host_mib, cudaStream_t stream,
+                 ops::QsaKvStorage storage = ops::QsaKvStorage::Bf16Fp16)
+        : plan_(make_pool_plan(head_dim, kv_heads, logical_pages, device_pages, storage)),
           backing_(plan_.bytes),
           pool_({backing_.p, backing_.bytes}, plan_.layout),
           tier_(pool_, resolve_host_pages(pool_, logical_pages, host_mib)),
@@ -53,7 +54,9 @@ public:
           pin_count_(static_cast<std::size_t>(logical_pages), 0),
           logical_pages_(logical_pages),
           device_pages_(device_pages),
-          stream_(stream) {
+          stream_(stream),
+          storage_(storage),
+          quant_group_(storage == ops::QsaKvStorage::Int8Group64 ? 64 : 0) {
         upload_table(stream);
         validate_invariants();
     }
@@ -65,6 +68,14 @@ public:
 
     [[nodiscard]] Tensor k_pages() const { return pool_.plane(0); }
     [[nodiscard]] Tensor v_pages() const { return pool_.plane(1); }
+    [[nodiscard]] Tensor k_scale_pages() const {
+        return storage_ == ops::QsaKvStorage::Int8Group64 ? pool_.plane(2) : Tensor{};
+    }
+    [[nodiscard]] Tensor v_scale_pages() const {
+        return storage_ == ops::QsaKvStorage::Int8Group64 ? pool_.plane(3) : Tensor{};
+    }
+    [[nodiscard]] ops::QsaKvStorage storage() const noexcept { return storage_; }
+    [[nodiscard]] std::int32_t quant_group() const noexcept { return quant_group_; }
 
     [[nodiscard]] Tensor token_page_table() const {
         return Tensor(token_table_device_.p, DType::I32,
@@ -316,7 +327,8 @@ private:
     };
 
     static PoolPlan make_pool_plan(std::int32_t head_dim, std::int32_t kv_heads,
-                                   std::uint32_t logical_pages, std::uint32_t device_pages) {
+                                   std::uint32_t logical_pages, std::uint32_t device_pages,
+                                   ops::QsaKvStorage storage) {
         if (logical_pages == 0 || device_pages == 0 || device_pages > logical_pages) {
             throw std::invalid_argument("QSA page cache geometry must be positive");
         }
@@ -327,10 +339,23 @@ private:
         spec.logical_page_capacity = device_pages;
         spec.table_rows            = 1;
         spec.plane_order           = PagedKVPlaneOrder::PageMajor;
-        spec.planes.push_back(
-            PagedKVPlaneSpec{DType::BF16, head_dim, kv_heads, 256});
-        spec.planes.push_back(
-            PagedKVPlaneSpec{DType::FP16, head_dim, kv_heads, 256});
+        if (storage == ops::QsaKvStorage::Int8Group64) {
+            if (head_dim % 64 != 0) {
+                throw std::invalid_argument(
+                    "QSA INT8-G64 page cache requires head_dim divisible by 64");
+            }
+            spec.planes.push_back(PagedKVPlaneSpec{DType::I8, head_dim, kv_heads, 256});
+            spec.planes.push_back(PagedKVPlaneSpec{DType::I8, head_dim, kv_heads, 256});
+            spec.planes.push_back(
+                PagedKVPlaneSpec{DType::FP16, head_dim / 64, kv_heads, 256});
+            spec.planes.push_back(
+                PagedKVPlaneSpec{DType::FP16, head_dim / 64, kv_heads, 256});
+        } else if (storage == ops::QsaKvStorage::Bf16Fp16) {
+            spec.planes.push_back(PagedKVPlaneSpec{DType::BF16, head_dim, kv_heads, 256});
+            spec.planes.push_back(PagedKVPlaneSpec{DType::FP16, head_dim, kv_heads, 256});
+        } else {
+            throw std::invalid_argument("QSA page cache storage profile is not supported");
+        }
 
         LayoutBuilder builder;
         PoolPlan plan;
@@ -483,6 +508,8 @@ private:
     std::uint32_t logical_pages_  = 0;
     std::uint32_t device_pages_   = 0;
     cudaStream_t stream_          = nullptr;
+    ops::QsaKvStorage storage_    = ops::QsaKvStorage::Bf16Fp16;
+    std::int32_t quant_group_     = 0;
     bool poisoned_                = false;
     std::int32_t pinned_tail_     = -1;
     std::uint64_t spill_count_    = 0;
