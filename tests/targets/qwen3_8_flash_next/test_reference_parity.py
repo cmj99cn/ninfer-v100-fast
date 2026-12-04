@@ -131,7 +131,7 @@ def run_engine_probe(artifact, environment, targets=None):
     merged = dict(environment)
     merged["NINFER_FLASH_NEXT_ARTIFACT"] = artifact
     merged["LD_LIBRARY_PATH"] = NCCL + ":" + merged.get("LD_LIBRARY_PATH", "")
-    command = [str(ENGINE_PROBE), "--probe", "--prompt-ids",
+    command = [str(ENGINE_PROBE), "--probe", "--kv-cache", "bf16", "--prompt-ids",
                " ".join(str(token) for token in PROMPT)]
     if targets is not None:
         command.extend(["--target-tokens", " ".join(str(token) for token in targets)])

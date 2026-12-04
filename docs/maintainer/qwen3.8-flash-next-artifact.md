@@ -891,9 +891,12 @@ preserves the target's own figure instead of replacing it with the capacity-curv
 With `EngineOptions.kv_resident_tokens == 0` (the default) the INT8 cache is full-device and the
 per-layer host tier is inactive. The page-cache plumbing for a resident split with INT8 is
 implemented: each `QsaPageCache` carries all four planes (K/V codes plus K/V scales) and its
-spill/restore copies them verbatim. Only page-level spill/restore and page-cache construction are
-verified here; an end-to-end host-tier INT8 decode is left to Task 3. MTP/DFlash and prefix caching
-remain rejected with INT8 KV until M4, since those paths still copy 2-byte logical pages.
+spill/restore copies them verbatim. Both page-level spill/restore and an end-to-end host-tier INT8
+decode have now been measured (§13.3): the 59K run keeps 576 of 4097 page groups on device and
+3,521 on the host tier, with `kv_payload_bytes = 435,474,644` and `kv_host_bytes = 1,661,349,888`
+per rank. The 262,144-capacity allocation with the host tier succeeds; no full 262,144-token
+prefill was run. MTP/DFlash and prefix caching remain rejected with INT8 KV until M4, since those
+paths still copy 2-byte logical pages.
 
 ### 11.2 GDN state
 
@@ -946,15 +949,23 @@ the trailing QSA tail page. The capacity **reservation** is computed from `main_
 (4096 at `kv_capacity=262144`), so the reservation and the allocated 4097-page payload are distinct
 figures; the reservation does not include the tail page's token bytes.
 
-INT8 is not a route to a larger expert cache. The M2 host tier already keeps only about 0.58 GB of
-device KV per rank; an INT8 host tier would reduce that to about 0.29 GB, i.e. only ~0.2-0.3 GB
-more device headroom, while the INT8 full-device payload (1.86 GB) is **larger** than the BF16/FP16
-host-tier device KV and therefore consumes more device memory, not less. That headroom is far
-smaller than the expert-cache gap between the observed cache sizes and 59K zero-miss (the 9030 vs
-8533 pair range is an expert-cache delta of well over 1 GB). The actual maximum loadable
-`--expert-cache-mib` and the 59K hit rate must be measured (Task 3); a 59K zero-miss P1 acceptance
-is not claimed and is expected to be infeasible under 4-bit experts on 32 GB. The automatic plan
-still targets its existing 0.995 coverage point (`5861` pairs); no INT8 claim changes that target.
+INT8 is not a route to a larger expert cache. The M2 host tier already keeps only a few hundred
+device page groups per rank; the measured 59K INT8 host-tier run keeps 576 of 4097 page groups on
+device (`kv_payload_bytes = 435,474,644`) and the BF16/FP16 host tier keeps the same 576 groups at
+`kv_payload_bytes = 654,889,172`. The INT8 host tier therefore frees only about
+0.2 GB of device memory, and the INT8 full-device payload (1.86 GB) is **larger** than the
+BF16/FP16 host-tier device KV and consumes more device memory, not less. That headroom is far
+smaller than the expert-cache gap needed for 59K zero-miss.
+
+The measured maximum loadable cache and 59K hit rate are in §13.3: INT8 host tier tops out at
+`--expert-cache-mib 23700` (8,988 pairs) and 23,800 is rejected against 26,026,704,896 B available
+with the 1 GiB reserve; INT8 full-device tops out at 22,000 MiB (8,343 pairs) and is not the
+acceptance path. The 59K routing union is 8,747 pairs on rank 0 and 9,046 on rank 1, so absolute
+zero-miss needs at least 9,046 pairs; the 8,988-pair maximum is 58 pairs short at rank 1 and a 59K
+zero-miss P1 acceptance is infeasible under 4-bit experts on 32 GB, not a profile bug. The measured
+59K INT8 run with the maximum cache and the merged 59K profile reaches hit `0.99964` (105 misses).
+The automatic plan still targets its existing 0.995 coverage point (`5861` pairs); no INT8 claim
+changes that target.
 
 Expert-cache admission reads the post-construction `cudaMemGetInfo` free bytes, not
 `device_reservation_bytes`. The plan curve, `MemorySummary`, and the registry consistency assertion
@@ -1270,3 +1281,64 @@ The HC and route phases are independent of the miss set and improve by the same 
 contexts. The routed span is miss-dominated at 59K; equal miss counts do not imply equal miss bytes
 or the same expert set, so the routed column is reported, not claimed as a pure kernel comparison.
 The isolated slot-bank kernel measurement above is the kernel-level evidence.
+
+### 13.3 P1 INT8-G64 capacity and quality acceptance
+
+The P1 target is the INT8-G64 QSA KV contract plus an honest measurement of what it buys. It is
+**not** a 59K zero-miss acceptance: that target is infeasible with 4-bit experts on 32 GB. Measured
+with 2 × Tesla V100-SXM2 32 GB, `sm_70`, CUDA 12.8, TP2, artifact
+`/home/cmj/models/Qwen3.8-Flash-Next-NInfer/qwen3_8_flash_next.ninfer`, raw evidence under
+`profiles/bench/p1-int8-kv/`. The driver is `build/tests/ninfer_flash_next_engine_bench` through
+the public Engine; a representative 59K run is
+
+```bash
+NINFER_FLASH_NEXT_ARTIFACT=/home/cmj/models/Qwen3.8-Flash-Next-NInfer/qwen3_8_flash_next.ninfer \
+build/tests/ninfer_flash_next_engine_bench --bench --cases 59000 --decode-tokens 32 --reps 1 \
+  --warmup 1 --max-context 262144 --kv-cache int8 --kv-resident-tokens 36864 \
+  --expert-cache-mib 23700 \
+  --expert-cache-profile profiles/bench/p1-int8-kv/expert-profile-flash-next-int8-59k.txt
+```
+
+The BF16 comparison is the same command with `--kv-cache bf16 --expert-cache-mib 22500`, and the
+full-device INT8 probe uses `--kv-resident-tokens 0 --expert-cache-mib 22000`. The bench default
+`--kv-cache int8` must be overridden for every BF16/FP16 reference or MTP measurement.
+`tests/targets/qwen3_8_flash_next/test_reference_parity.py` therefore passes `--kv-cache bf16` to
+its Engine probe so its BF16 reference semantics are unchanged.
+
+**Maximum loadable expert cache.** INT8 host tier with `--kv-resident-tokens 36864`:
+
+| Request | Result | Pairs | Note |
+|---|---:|---:|---|
+| 23,700 MiB | admitted | 8,988 | maximum measured |
+| 23,800 MiB | rejected | — | 24,956,108,800 B requested vs 26,026,704,896 B available, 1 GiB reserve |
+
+The full-device INT8 path is not the acceptance path: its maximum is 22,000 MiB (8,343 pairs)
+because it keeps all 4097 page groups on device, about 1.4 GB more device KV than the host tier.
+
+**59K routing and hit.** The merged 59K profile's routing union is 8,747 pairs on rank 0 and 9,046
+on rank 1. Absolute zero-miss therefore needs at least 9,046 pairs; the 8,988-pair maximum is 58
+pairs short on rank 1. This is an expert-cache capacity limit, not a profile bug. With cache 23,700
+and the merged profile, the 59K case (58968 prompt tokens, 32 requested, 31 committed decode
+tokens) measures:
+
+| Profile | Cache | Hit rate | Misses | Decode tok/s | TTFT (s) | Device pages | Host pages | `kv_payload_bytes` | `kv_host_bytes` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| INT8-G64 | 23,700 | 0.99964 | 105 | 40.61 | 361.6 | 576 / 4097 | 3,521 | 435,474,644 | 1,661,349,888 |
+| BF16/FP16 | 22,500 | 0.9937 | — | 44.37 | 359.2 | 576 / 4097 | 3,521 | 654,889,172 | 3,222,011,904 |
+
+INT8 decode is about 8.5% slower than BF16 at 59K (INT8 QSA dequant plus host-tier synchronization),
+while the host pinned KV bytes roughly halve and the INT8 contract is met. The INT8 host tier
+allocates successfully at `--max-context 262144` (full INT8 KV plus host tier); no full-length
+262,144-token prefill was run.
+
+**Quality evidence.** The independent INT8 QSA K/V oracle is exact (Task 1,
+`qsa_test` plus the INT8 reduction-order test). On the synthetic prompt the 59K 32-token greedy
+sequence and the 8-token probe target tokens agree between BF16 and INT8; the free-running probe
+argmax is a boundary event on a flat distribution, so the probe is retained as a weak signal only.
+Probe mean NLL is INT8 `0.578` versus BF16 `0.919`; this is not a corpus-level quality result and
+must not be read as an INT8 quality improvement.
+
+**Limits.** INT8 decode is ~8.5% slower at 59K; 59K zero-miss is short by 58 pairs at the maximum
+cache; the 262,144-token allocation is verified but no full-length prefill is measured; and INT8
+still rejects `--spec` (MTP/DFlash) and prefix caching at construction. Raising the 59K decode rate
+is the P2/P3 route (QSA and prefill kernel port), not a P1 result.

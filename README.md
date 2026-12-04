@@ -152,6 +152,16 @@ INT8 KV 目前与 `--spec`（MTP/DFlash）和 prefix cache 互斥，构造期会
 `tools/bench/run_flash_next_bench.py` 默认 `--kv-cache int8`；BF16/FP16 速度表必须显式传
 `--kv-cache bf16`，M4 前的 MTP 测试也应显式传 `--kv-cache bf16`。
 
+P1 验收（2×V100-SXM2-32GB、TP2、`sm_70`、CUDA 12.8）：INT8 host tier（`--kv-resident-tokens
+36864`）最大可加载 cache 为 **23,700 MiB（8,988 pairs）**，23,800 被拒（available
+26,026,704,896 B，1 GiB reserve）；INT8 full-device 只能到 22,000 MiB（8,343 pairs），不是验收路径。
+59K 路由并集为 rank0 **8,747**、rank1 **9,046** pairs，最大 8,988 pairs **差 58 对**，
+**59K 0 miss 不可行**。cache 23,700 + 59K profile 实测 hit **0.99964（105 misses）**、decode
+**40.61 tok/s**、TTFT **361.6 s**；BF16 59K（cache 22,500）为 hit 0.9937、decode **44.37
+tok/s**、TTFT 359.2 s，INT8 decode 约慢 **8.5%**，但 host pinned KV 约减半。262144 容量下 INT8
+host tier 可成功分配（未跑 262144 全长 prefill）。细节见
+[`docs/maintainer/qwen3.8-flash-next-artifact.md`](docs/maintainer/qwen3.8-flash-next-artifact.md) §13.3。
+
 **实测条件**：2×V100-SXM2-32GB、TP2、`sm_70`、CUDA 12.8、greedy、eager 单请求，128-token、
 2 reps、cache 15000 MiB + 专家画像（expert profile）、0 miss、window=3。最终配置为 Q4 proposal/head
 默认 + draft=3 + `NINFER_FLASH_NEXT_DRAFT_MIN_P=0.8` + 专家画像 0 miss（变量名必须完整；漏掉 `NEXT`
@@ -834,6 +844,18 @@ construction together with `--spec` (MTP/DFlash) and prefix caching; the optiona
 (`--kv-resident-tokens`) remains available. `tools/bench/flash_next_engine_bench` and
 `tools/bench/run_flash_next_bench.py` default to `--kv-cache int8`; pass `--kv-cache bf16`
 explicitly for the BF16/FP16 speed table and for MTP benchmarks before M4.
+
+P1 acceptance (2×V100-SXM2-32GB, TP2, `sm_70`, CUDA 12.8): the INT8 host tier
+(`--kv-resident-tokens 36864`) loads at most **23,700 MiB (8,988 pairs)**; 23,800 is rejected
+(available 26,026,704,896 B with the 1 GiB reserve). INT8 full-device tops out at 22,000 MiB
+(8,343 pairs) and is not the acceptance path. The 59K routing union is **8,747** pairs on rank 0
+and **9,046** on rank 1, so the 8,988-pair maximum is **58 pairs short** and **59K zero-miss is
+infeasible**. With cache 23,700 plus the 59K profile, the measured hit rate is **0.99964 (105
+misses)**, decode **40.61 tok/s**, TTFT **361.6 s**; BF16 59K (cache 22,500) measures hit 0.9937,
+decode **44.37 tok/s**, TTFT 359.2 s. INT8 decode is about **8.5% slower**, while host pinned KV
+roughly halves. The 262,144-capacity INT8 host tier allocates successfully (no full 262,144-token
+prefill was run). See
+[`docs/maintainer/qwen3.8-flash-next-artifact.md`](docs/maintainer/qwen3.8-flash-next-artifact.md) §13.3.
 
 **Conditions**: 2×V100-SXM2-32GB, TP2, `sm_70`, CUDA 12.8, greedy, eager single request, window=3,
 128-token, 2 reps, cache 15000 MiB + expert profile, 0 miss. Final config = Q4 proposal/head default

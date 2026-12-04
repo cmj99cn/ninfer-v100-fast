@@ -332,8 +332,15 @@ registered targets reject it at startup. For `qwen3.8-flash-next`, `int8` select
 main-cache profile (I8 K/V codes plus FP16 group-64 scales; the index-K plane stays BF16) and
 `bf16` keeps the default BF16-K / FP16-V path. That target rejects `iq4nl`, and rejects `int8`
 together with `--spec` (MTP/DFlash/DFlash2) or prefix caching because those state transactions
-still assume 2-byte logical KV pages. At `--max-context 1048576` on the RTX 5090 pair, `int8`
-is therefore mandatory, because a BF16 pool at that window does not fit both cards. The
+still assume 2-byte logical KV pages. The benchmark flags are separate from `--kv-dtype`:
+`tools/bench/flash_next_engine_bench` and `tools/bench/run_flash_next_bench.py` accept
+`--kv-cache bf16|int8|iq4nl` and **default to `int8`**; pass `--kv-cache bf16` explicitly for the
+BF16/FP16 reference and for every MTP measurement before M4. The P1 measurement on
+2×V100-SXM2-32GB tops the INT8 host tier out at 23,700 MiB (8,988 expert pairs) with a 59K hit rate
+of 0.99964 and decode 40.61 tok/s versus BF16 44.37 tok/s at cache 22,500; 59K zero-miss is
+infeasible because the routing union is 9,046 pairs on rank 1. At `--max-context 1048576` on the
+RTX 5090 pair, `int8` is therefore mandatory, because a BF16 pool at that window does not fit both
+cards. The
 1,048,576-token configuration is
 `--tp 2 --devices A,B --rope yarn --yarn-factor 4.0 --yarn-origin 262144 --kv-dtype int8
 --kv-capacity auto`; it reserves 26.93 GiB per device without a speculative backend and 28.42 GiB
