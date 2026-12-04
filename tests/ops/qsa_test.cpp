@@ -151,6 +151,75 @@ std::vector<double> rotate(const std::vector<double>& z, const std::array<double
     return out;
 }
 
+// Independent FP32 norm+RoPE path used to build the INT8 K oracle. The production K quantizer sees
+// the FP32 norm+RoPE value, so the expected codes/scales must come from an FP32 evaluation rather
+// than casting an FP64 vector at the codec entrance.
+std::vector<float> rmsnorm_f32(const std::vector<float>& x, const std::vector<double>& gain,
+                               std::int32_t dim) {
+    float sum = 0.0F;
+    for (float value : x) sum += value * value;
+    const float inverse =
+        1.0F / std::sqrt(sum / static_cast<float>(dim) + static_cast<float>(kEpsilon));
+    std::vector<float> out(static_cast<std::size_t>(dim));
+    for (std::int32_t d = 0; d < dim; ++d) {
+        out[static_cast<std::size_t>(d)] =
+            x[static_cast<std::size_t>(d)] *
+            (1.0F + static_cast<float>(gain[static_cast<std::size_t>(d)])) * inverse;
+    }
+    return out;
+}
+
+std::vector<float> rotate_f32(const std::vector<float>& z, const std::array<double, 3>& rho,
+                              std::int32_t dim) {
+    const std::int32_t half = kRotary / 2;
+    std::vector<float> out(static_cast<std::size_t>(dim));
+    for (std::int32_t i = 0; i < half; ++i) {
+        const float frequency =
+            std::pow(static_cast<float>(kTheta),
+                     -2.0F * static_cast<float>(i) / static_cast<float>(kRotary));
+        const float angle = static_cast<float>(rho[static_cast<std::size_t>(i % 3)]) * frequency;
+        const float sine = std::sin(angle);
+        const float cosine = std::cos(angle);
+        out[static_cast<std::size_t>(i)] = z[static_cast<std::size_t>(i)] * cosine -
+                                           z[static_cast<std::size_t>(i + half)] * sine;
+        out[static_cast<std::size_t>(i + half)] = z[static_cast<std::size_t>(i + half)] * cosine +
+                                                   z[static_cast<std::size_t>(i)] * sine;
+    }
+    for (std::int32_t d = kRotary; d < dim; ++d) {
+        out[static_cast<std::size_t>(d)] = z[static_cast<std::size_t>(d)];
+    }
+    return out;
+}
+
+// FP32 overload of the independent codec oracle.
+std::vector<std::int8_t> quantize_groups(const std::vector<float>& values,
+                                         std::int32_t group,
+                                         std::vector<std::uint16_t>& scales) {
+    const std::size_t groups = values.size() / static_cast<std::size_t>(group);
+    std::vector<std::int8_t> codes(values.size());
+    scales.assign(groups, 0);
+    for (std::size_t g = 0; g < groups; ++g) {
+        float absmax = 0.0F;
+        for (std::int32_t d = 0; d < group; ++d) {
+            absmax = std::max(absmax, std::fabs(values[g * static_cast<std::size_t>(group) + d]));
+        }
+        const std::uint16_t scale_bits = f32_to_f16(absmax > 0.0F ? absmax / 127.0F : 0.0F);
+        const float represented = f16_to_f32(scale_bits);
+        const float inverse = represented > 0.0F ? 1.0F / represented : 0.0F;
+        scales[g] = scale_bits;
+        for (std::int32_t d = 0; d < group; ++d) {
+            int q = 0;
+            if (inverse != 0.0F) {
+                q = static_cast<int>(
+                    std::nearbyint(values[g * static_cast<std::size_t>(group) + d] * inverse));
+                q = std::max(-127, std::min(127, q));
+            }
+            codes[g * static_cast<std::size_t>(group) + d] = static_cast<std::int8_t>(q);
+        }
+    }
+    return codes;
+}
+
 Tensor tensor(void* data, DType dtype, std::initializer_list<std::int32_t> shape) {
     return Tensor(data, dtype, shape);
 }
@@ -355,8 +424,9 @@ int run_prepare(const PrepareCase& c, cudaStream_t stream, WorkspaceArena& arena
             } else {
                 const std::int32_t local = block_start - F;
                 for (std::int32_t axis = 0; axis < 3; ++axis) {
+                    const std::int32_t a = c.axes == 1 ? 0 : axis;
                     rho_block[static_cast<std::size_t>(axis)] =
-                        c.positions[static_cast<std::size_t>((local * c.axes + axis) * c.B + b)];
+                        c.positions[static_cast<std::size_t>((local * c.axes + a) * c.B + b)];
                 }
             }
             const std::vector<double> rotated =
@@ -556,8 +626,12 @@ int run_prepare_i8(const PrepareCase& c, cudaStream_t stream, WorkspaceArena& ar
                                                         (t + c.T * b)))],
                                    c.activation);
                 }
-                const std::vector<double> rotated =
-                    rotate(rmsnorm(key, gain_vector(c.norm_key), kHeadDim), rho, kHeadDim);
+                std::vector<float> key_f(static_cast<std::size_t>(kHeadDim));
+                for (std::int32_t d = 0; d < kHeadDim; ++d) {
+                    key_f[static_cast<std::size_t>(d)] = static_cast<float>(key[static_cast<std::size_t>(d)]);
+                }
+                const std::vector<float> rotated =
+                    rotate_f32(rmsnorm_f32(key_f, gain_vector(c.norm_key), kHeadDim), rho, kHeadDim);
                 std::vector<std::uint16_t> k_scales;
                 std::vector<std::uint16_t> v_scales;
                 const std::vector<std::int8_t> k_codes = quantize_groups(rotated, 64, k_scales);
@@ -636,8 +710,9 @@ int run_prepare_i8(const PrepareCase& c, cudaStream_t stream, WorkspaceArena& ar
             } else {
                 const std::int32_t local = block_start - F;
                 for (std::int32_t axis = 0; axis < 3; ++axis) {
+                    const std::int32_t a = c.axes == 1 ? 0 : axis;
                     rho_block[static_cast<std::size_t>(axis)] =
-                        c.positions[static_cast<std::size_t>((local * c.axes + axis) * c.B + b)];
+                        c.positions[static_cast<std::size_t>((local * c.axes + a) * c.B + b)];
                 }
             }
             const std::vector<double> rotated =
@@ -1325,11 +1400,11 @@ int run_prepare_cases(cudaStream_t stream, WorkspaceArena& arena) {
 
     // INT8-G64 append. The K projections are BF16-exact integers, the key norm gain is zero and
     // every rotary coordinate is zero, so the represented FP32 K value is x * inv_rms with the
-    // common per-head inv_rms = 1/sqrt(mean(x^2)+eps). The oracle recomputes that represented FP64
-    // value and applies the codec; because the group absmax and the scale share inv_rms, the
-    // quantizer codes round back to the projection integers. This pins codes/scales exactly over
-    // every 64-feature group boundary and a zero-scale group; it relies on the oracle, not on a
-    // literal "no normalization" assumption.
+    // common per-head inv_rms = 1/sqrt(mean(x^2)+eps). The oracle recomputes that represented FP32
+    // norm+RoPE value and applies the codec, so each code is a function of the FP32 value and its
+    // group absmax M: code = round(x * inv_rms / FP16(M * inv_rms / 127)) ~= x * 127 / M. It is
+    // NOT the original integer except in the M == 127 group; the point of this case is that the
+    // oracle derives the codes, covering every 64-feature group boundary and a zero-scale group.
     {
         PrepareCase p3;
         p3.label = "qsa_prepare int8-g64";
@@ -1486,6 +1561,42 @@ int run_prepare_cases(cudaStream_t stream, WorkspaceArena& arena) {
         p5.tail_rope = {0, 0, 0};
         failures += run_prepare_i8(p5, stream, arena);
         failures += run_prepare_i8(fp16_prepare(p5), stream, arena);
+    }
+
+    // INT8-G64 append that writes at least one complete index block (F=0, n=4 -> block 0), so the
+    // index cache comparison is a real write, not sentinel-vs-sentinel. Main positions are distinct
+    // so the K rows do not collide, and the K oracle uses the independent FP32 norm+RoPE path.
+    {
+        PrepareCase p6;
+        p6.label = "qsa_prepare int8-g64 index block";
+        p6.T = 4;
+        p6.B = 1;
+        p6.axes = 1;
+        p6.logical_pages = 1;
+        p6.record_width = 4;
+        p6.physical_pages = 1;
+        p6.index_pages = 1;
+        p6.valid = {4};
+        p6.table_rows = {0};
+        p6.positions = {0, 1, 2, 3};
+        p6.page_table = {0};
+        p6.proj_key = bf16_inputs(static_cast<std::size_t>(kHeadDim) * kKvHeads * 4, 60U, -2.0F, 2.0F);
+        p6.proj_value =
+            bf16_inputs(static_cast<std::size_t>(kHeadDim) * kKvHeads * 4, 61U, -2.0F, 2.0F);
+        p6.proj_query =
+            bf16_inputs(static_cast<std::size_t>(kHeadDim) * kQHeads * 4, 62U, -2.0F, 2.0F);
+        p6.proj_index_query =
+            bf16_inputs(static_cast<std::size_t>(kIndexDim) * kIndexHeads * 4, 63U, -2.0F, 2.0F);
+        p6.proj_index_key =
+            bf16_inputs(static_cast<std::size_t>(kIndexDim) * 4, 64U, -2.0F, 2.0F);
+        p6.norm_query = bf16_inputs(kHeadDim, 65U, 0.5F, 2.0F);
+        p6.norm_key = bf16_inputs(kHeadDim, 66U, 0.5F, 2.0F);
+        p6.norm_index_query = bf16_inputs(kIndexDim, 67U, 0.5F, 2.0F);
+        p6.norm_index_key = bf16_inputs(kIndexDim, 68U, 0.5F, 2.0F);
+        p6.tail_keys.assign(static_cast<std::size_t>(kIndexDim) * kCompress, 0);
+        p6.tail_rope = {0, 0, 0};
+        failures += run_prepare_i8(p6, stream, arena);
+        failures += run_prepare_i8(fp16_prepare(p6), stream, arena);
     }
 
     return failures;
