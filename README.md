@@ -4,18 +4,25 @@
 
 基于 NInfer 的 Tesla V100 推理引擎：单进程 TP2（TP4 为 4×16GB legacy 回归）、NVLink 加速、多轮前缀缓存、长上下文 prefill 优化与 MTP 加速解码，目标是在 2×V100-SXM2-32GB 上把 Qwen3.8-27B NVFP4 的吞吐与延迟做到当前硬件的极限。
 
+> **本分支 Flash-Next 开发已中止（2026-12-04）。** 原因、实测与教训见
+> [Flash-Next KV host tier / INT8 事后总结](docs/maintainer/flash-next-kv-host-tier-postmortem.md)。
+> 生产建议使用 Strata UD-Q4_K_XL / IQ2_XS；本仓库保留为参考与上游贡献。
+
 ---
 
 ## 分支定位（请先读）
 
 本分支是 **`feat/qwen3-8-flash-next`** Flash-Next 开发分支，基于 main 的 **v0.2.5**
 （27B NVFP4 发布版）。下文保留 main 的 v0.2.5 27B 发布内容，均标注为「main 分支发布状态」；
-**本分支主体是 Flash-Next——仍在开发中的 target，不是发布产品**。
+**本分支主体是 Flash-Next——开发已中止，不是发布产品**。停止原因：59K decode 44–45 tok/s、
+prefill 166 tok/s，低于 Strata UD-Q4_K_XL（57–69）；59K 下 4-bit 专家的 request-wide 0 miss 在
+32GB 上不可行；62–64 tok/s 受 V100 kernel 限制，P2/P3 移植预计 2–3 个月且 ROI 不成比例。详见
+[事后总结](docs/maintainer/flash-next-kv-host-tier-postmortem.md)。
 
 - **模型与术语**：Flash-Next 即 **Qwen3.8-Flash-Next**（Qwen4Exp 系列），亦可写作
   `qwen3.8-flash-next`；48 层（36 GDN + 12 QSA）、512 routed experts、NVFP4 权重 +
   FP8 draft bank、TP2、INT8 KV、262144 上下文。
-- **本轮 MTP 结论（诚实记录）**：Flash-Next MTP 现已快过 base——base no-spec **70.73–70.82 tok/s**；
+- **本轮 MTP 结论（开发中止前的最终记录）**：Flash-Next MTP 现已快过 base——base no-spec **70.73–70.82 tok/s**；
   最终配置（Q4 proposal/head 默认 + draft=3 + `NINFER_FLASH_NEXT_DRAFT_MIN_P=0.8` + 专家画像
   0 miss，TP2 / `sm_70` / CUDA 12.8 / greedy / eager 单请求 / window=3 / 128 token / 2 reps）多次实测
   **111–113 tok/s**、acceptance **0.858–0.862**，即 **1.60× base**。历史 110.3–110.5 tok/s /
@@ -80,7 +87,7 @@ decode/prefill 性能回退（详见“速度”节）。
 | **缓冲命中做到极致** | `--prefix-cache` 内容寻址前缀缓存，多轮对话复用历史 KV，不重复 prefill |
 | **预填充速度做到极致** | 长文档 splitd prefill 内核（174K 上下文实测 +7.5%） |
 | **解码速度做到极致** | MTP 投机解码（`--spec mtp`）+ SM70 INT8 key-split 注意力内核 |
-| **Flash-Next target（开发中，非发布产品）** | Qwen3.8-Flash-Next / Qwen4Exp：48 层（36 GDN + 12 QSA）、512 routed experts、NVFP4 权重 + FP8 draft bank、TP2、INT8 KV、262144 上下文；artifact `/home/cmj/models/Qwen3.8-Flash-Next-NInfer/qwen3_8_flash_next.ninfer`（v3 容器，108 GB，分 4 个 part） |
+| **Flash-Next target（开发已中止，非发布产品）** | Qwen3.8-Flash-Next / Qwen4Exp：48 层（36 GDN + 12 QSA）、512 routed experts、NVFP4 权重 + FP8 draft bank、TP2、INT8 KV、262144 上下文；artifact `/home/cmj/models/Qwen3.8-Flash-Next-NInfer/qwen3_8_flash_next.ninfer`（v3 容器，108 GB，分 4 个 part） |
 
 ---
 
@@ -124,7 +131,7 @@ host tier 容量公式与分配失败指标；v0.2.4 消除多实例接纳被解
 MTP-3 87/200 = 43.5%**。MTP-3 decode 四点
 （262144 上下文、INT8 KV、FP16-embedding 制品）：**104.7 / 98.9 / 109.6 / 98.1 tok/s**。
 
-**速度与质量优化已基本到达本硬件平台的上限（仅为 main 分支 27B v0.2.5 发布版的结论，不适用于本分支开发中的 Flash-Next target）。**
+**速度与质量优化已基本到达本硬件平台的上限（仅为 main 分支 27B v0.2.5 发布版的结论，不适用于本分支已中止开发的 Flash-Next target）。**
 
 - decode：MTP-3 在四个上下文点为 104.7/98.9/109.6/98.1 tok/s，已达到或超过参考表
   （106.8/99.2/99.7/84.4）；MTP 接受率 52–66%，继续加 draft 或改采样策略的收益已进入平台期。
@@ -136,7 +143,7 @@ MTP-3 87/200 = 43.5%**。MTP-3 decode 四点
 剩余项（44%→43% 的边界采样、未测的 DFlash 路径）是边际优化，不是大杠杆；进一步提升需要
 不同硬件或改变产品模型。详见“质量”节的“可优化点”。
 
-### Flash-Next 分支实测（开发中，非发布产品）
+### Flash-Next 分支实测（开发已中止，非发布产品）
 
 本节是 `feat/qwen3-8-flash-next` 分支的新增内容，与上文 main 的 27B 发布数据分开记录。
 Flash-Next 即 **Qwen3.8-Flash-Next**（Qwen4Exp 系列，亦写作 `qwen3.8-flash-next`）：
@@ -240,7 +247,7 @@ rejection sampling 不可替代 bit-exact（数学上退化为严格比较）；
 
 | 引擎 / target | 并行 | no-spec（tok/s） | MTP（tok/s） | 来源 |
 |---|---|---:|---|---|
-| ninfer Flash-Next（本分支，开发中） | TP2 | 70.73–70.82 | **111–113**（draft=3 + Q4 + `NINFER_FLASH_NEXT_DRAFT_MIN_P=0.8`，acc 0.858–0.862，约 1.60×） | 本分支多次实测，cache 15000 MiB + expert profile，0 miss，window=3，greedy，128 token / 2 reps |
+| ninfer Flash-Next（本分支，开发已中止） | TP2 | 70.73–70.82 | **111–113**（draft=3 + Q4 + `NINFER_FLASH_NEXT_DRAFT_MIN_P=0.8`，acc 0.858–0.862，约 1.60×） | 本分支多次实测，cache 15000 MiB + expert profile，0 miss，window=3，greedy，128 token / 2 reps |
 | ninfer 27B（main v0.2.5 发布） | TP2 | 51.0 | 104.7（draft=3，2.74 tok/round，58% accept） | README 速度表 / `docs/vs-1cat-2026-10-16.md:67` |
 | 1cat-vllm | TP2 | 49.6 | 无权威数据 | `docs/vs-1cat-2026-10-16.md:40,67`（仅 no-spec）。本地 `speed_1cat_nvfp4_mtp.json` 文件名带 `mtp` 但无 spec 字段，不足以作为 1cat MTP 数字 |
 | Strata（层分 PP） | 层分 PP | 未单独给出 | ~110（`--spec 4 --mtp`，层分 PP） | Strata `NEXT_SESSION_HANDOFF.md:229-236` |
@@ -323,7 +330,7 @@ TP4 拒绝；它把 acceptance 从 MTP 的 0.86 提到 0.99，已接近 2× base
 | CUDA | 12.8 |
 | 编译器 | GCC 13.3，CMake ≥ 3.28，Ninja |
 | 模型（main v0.2.5 发布） | 自转换 `qwen3_8_27b_nvfp4_f16embed.ninfer`（NVFP4 + FP16 embedding，18.0 GiB；质量/速度实测用它）与标准 `qwen3_8_27b_nvfp4.ninfer`（16.8 GiB，速度相同）；源 `unsloth/Qwen3.8-27B-NVFP4` |
-| Flash-Next 模型（本分支开发中） | `/home/cmj/models/Qwen3.8-Flash-Next-NInfer/qwen3_8_flash_next.ninfer`（Qwen3.8-Flash-Next / Qwen4Exp，NVFP4 + FP8 draft bank，v3 容器，108 GB / 4 part，TP2，INT8 KV，262144 上下文） |
+| Flash-Next 模型（本分支开发已中止） | `/home/cmj/models/Qwen3.8-Flash-Next-NInfer/qwen3_8_flash_next.ninfer`（Qwen3.8-Flash-Next / Qwen4Exp，NVFP4 + FP8 draft bank，v3 容器，108 GB / 4 part，TP2，INT8 KV，262144 上下文） |
 | 服务参数 | `--tp 2 --devices 0,1 --kv-dtype int8 --max-context 262144` |
 
 ## 测试用例与结果
@@ -361,7 +368,7 @@ MTP 为各点 **2.0–2.7×**，接受率 **52–66%**（2.5–3.0 tok/round）�
 
 15 轮长上下文压力测试（8K tokens 起步、每轮追加代码块至约 39K）：全部成功，server 日志确认持续命中 `reuse=block_snapshot`，末轮缓存命中约 36800 tokens，命中后 prefill 仍保持 1200–1600 tok/s。
 
-#### Flash-Next 分支实测速度（开发中，非发布产品）
+#### Flash-Next 分支实测速度（开发已中止，非发布产品）
 
 条件：2×V100-SXM2-32GB、TP2、`sm_70`、CUDA 12.8、greedy、eager 单请求、window=3，128-token、
 2 reps、cache 15000 MiB + 专家画像（0 miss）；最终配置 = Q4 proposal/head 默认 + draft=3 +
@@ -689,8 +696,15 @@ A Tesla V100 inference engine based on NInfer: single-process TP2 (TP4 remains a
 
 This branch is **`feat/qwen3-8-flash-next`**, a Flash-Next development branch based on main's
 **v0.2.5 (27B NVFP4 release)**. The main v0.2.5 27B release content is retained below and explicitly
-marked as "main branch release status"; **the subject of this branch is Flash-Next—an in-development
-target, not a released product**.
+marked as "main branch release status"; **the subject of this branch is Flash-Next—development
+stopped, not a released product**.
+
+> **Development stopped (2026-12-04).** At 59K Flash-Next measures 44-45 tok/s decode / 166 tok/s
+> prefill, below Strata UD-Q4_K_XL (57-69); request-wide zero expert miss at 59K is infeasible with
+> 4-bit experts on 32 GB; 62-64 tok/s is V100-kernel-bound and the P2/P3 port is a 2-3 month bet with
+> unattractive ROI. Use Strata for production; this repository remains a reference/upstream
+> contribution. See the
+> [postmortem](docs/maintainer/flash-next-kv-host-tier-postmortem.md).
 
 - **Model and terminology**: Flash-Next is **Qwen3.8-Flash-Next** (Qwen4Exp series, also written
   `qwen3.8-flash-next`): 48 layers (36 GDN + 12 QSA), 512 routed experts, NVFP4 weights + FP8 draft
@@ -766,7 +780,7 @@ On 2×Tesla V100-SXM2-32GB (NVLink), use **one engine** to satisfy all of the fo
 | **Maximum cache hits** | `--prefix-cache` content-addressed prefix cache reuses historical KV across multi-turn conversations without re-prefill |
 | **Maximum prefill speed** | Long-document splitd prefill kernels (+7.5% measured at 174K context) |
 | **Maximum decode speed** | MTP speculative decoding (`--spec mtp`) + SM70 INT8 key-split attention kernels |
-| **Flash-Next target (in development, not a released product)** | Qwen3.8-Flash-Next / Qwen4Exp: 48 layers (36 GDN + 12 QSA), 512 routed experts, NVFP4 weights + FP8 draft bank, TP2, INT8 KV, 262144 context; artifact `/home/cmj/models/Qwen3.8-Flash-Next-NInfer/qwen3_8_flash_next.ninfer` (v3 container, 108 GB in 4 parts) |
+| **Flash-Next target (development stopped, not a released product)** | Qwen3.8-Flash-Next / Qwen4Exp: 48 layers (36 GDN + 12 QSA), 512 routed experts, NVFP4 weights + FP8 draft bank, TP2, INT8 KV, 262144 context; artifact `/home/cmj/models/Qwen3.8-Flash-Next-NInfer/qwen3_8_flash_next.ninfer` (v3 container, 108 GB in 4 parts) |
 
 ---
 
@@ -828,7 +842,7 @@ The remaining items (the 44% -> 43% borderline sampling and the untested DFlash 
 marginal, not large levers; further gains need different hardware or a changed product model.
 See the "optimizable point" note in the Quality section.
 
-### Flash-Next Branch Measurements (in development, not a released product)
+### Flash-Next Branch Measurements (development stopped, not a released product)
 
 This section is new to the `feat/qwen3-8-flash-next` branch and is kept separate from the main 27B
 release data above. Flash-Next is **Qwen3.8-Flash-Next** (Qwen4Exp series, also written
@@ -949,7 +963,7 @@ differ, so cross-row numbers are directional rather than a strict same-configura
 
 | Engine / target | Parallelism | no-spec (tok/s) | MTP (tok/s) | Source |
 |---|---|---:|---|---|
-| ninfer Flash-Next (this branch, in development) | TP2 | 70.73–70.82 | **111–113** (draft=3 + Q4 + `NINFER_FLASH_NEXT_DRAFT_MIN_P=0.8`, acc 0.858–0.862, about 1.60×) | this branch, multi-run: cache 15000 MiB + expert profile, 0 miss, window=3, greedy, 128 token / 2 reps |
+| ninfer Flash-Next (this branch, development stopped) | TP2 | 70.73–70.82 | **111–113** (draft=3 + Q4 + `NINFER_FLASH_NEXT_DRAFT_MIN_P=0.8`, acc 0.858–0.862, about 1.60×) | this branch, multi-run: cache 15000 MiB + expert profile, 0 miss, window=3, greedy, 128 token / 2 reps |
 | ninfer 27B (main v0.2.5 release) | TP2 | 51.0 | 104.7 (draft=3, 2.74 tok/round, 58% accept) | README speed table / `docs/vs-1cat-2026-10-16.md:67` |
 | 1cat-vllm | TP2 | 49.6 | no authoritative data | `docs/vs-1cat-2026-10-16.md:40,67` (no-spec only). Local `speed_1cat_nvfp4_mtp.json` has `mtp` in its name but no spec field, so it cannot back a 1cat MTP figure |
 | Strata (layer-split PP) | layer-split PP | not given separately | ~110 (`--spec 4 --mtp`, layer-split PP) | Strata `NEXT_SESSION_HANDOFF.md:229-236` |
@@ -1042,7 +1056,7 @@ greedy contract.
 | CUDA | 12.8 |
 | Compiler | GCC 13.3, CMake ≥ 3.28, Ninja |
 | Model (main v0.2.5 release) | Self-converted `qwen3_8_27b_nvfp4_f16embed.ninfer` (NVFP4 + FP16 embedding, 18.0 GiB; used for the quality/speed measurements) and the standard `qwen3_8_27b_nvfp4.ninfer` (16.8 GiB, same speed); source `unsloth/Qwen3.8-27B-NVFP4` |
-| Flash-Next model (in development on this branch) | `/home/cmj/models/Qwen3.8-Flash-Next-NInfer/qwen3_8_flash_next.ninfer` (Qwen3.8-Flash-Next / Qwen4Exp, NVFP4 + FP8 draft bank, v3 container, 108 GB / 4 parts, TP2, INT8 KV, 262144 context) |
+| Flash-Next model (development stopped on this branch) | `/home/cmj/models/Qwen3.8-Flash-Next-NInfer/qwen3_8_flash_next.ninfer` (Qwen3.8-Flash-Next / Qwen4Exp, NVFP4 + FP8 draft bank, v3 container, 108 GB / 4 parts, TP2, INT8 KV, 262144 context) |
 | Server flags | `--tp 2 --devices 0,1 --kv-dtype int8 --max-context 262144` |
 
 ## Test Cases and Results
@@ -1082,7 +1096,7 @@ increases by about 0.15s (draft initialization). Measured with the f16embed arti
 
 15-turn long-context stress test (starting at 8K tokens, appending a code block each turn up to ~39K): all turns succeeded. Server logs confirm continuous `reuse=block_snapshot` hits; the last turn hit ~36800 cached tokens, and prefill still sustained 1200–1600 tok/s after the hit.
 
-#### Flash-Next Branch Measurements Speed (in development, not a released product)
+#### Flash-Next Branch Measurements Speed (development stopped, not a released product)
 
 Conditions: 2×V100-SXM2-32GB, TP2, `sm_70`, CUDA 12.8, greedy, eager single request, window=3,
 128-token, 2 reps, cache 15000 MiB + expert profile (0 miss); final config = Q4 proposal/head default
